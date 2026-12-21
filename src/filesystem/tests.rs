@@ -1495,3 +1495,24 @@ async fn denylist_archive_hard_links(userspace: bool) {
     assert_eq!(env.read("plugins/config.yml"), "b: 2");
 }
 both_resolvers!(denylist_archive_hard_links);
+
+async fn remove_empty_dir(userspace: bool) {
+    let env = env();
+    let fs = env.fs_with(userspace, 0, &["locked/"]);
+    env.write("full/file.txt", "data");
+    fs::create_dir_all(env.path("empty")).unwrap();
+    fs::create_dir_all(env.path("locked")).unwrap();
+    symlink("full", env.path("link")).unwrap();
+    assert!(matches!(fs.remove_empty_dir("/full"), Err(FsError::BadRequest(_))));
+    assert_eq!(env.read("full/file.txt"), "data");
+    // A symlink is not a directory to remove, even when it points at one.
+    assert!(fs.remove_empty_dir("/link").is_err());
+    assert!(env.path("full").is_dir());
+    assert!(matches!(fs.remove_empty_dir("/locked"), Err(FsError::Denylisted)));
+    assert!(matches!(fs.remove_empty_dir("/"), Err(FsError::BadRequest(_))));
+    fs.remove_empty_dir("/empty").unwrap();
+    assert!(!env.path("empty").exists());
+    env.assert_outside_untouched();
+}
+
+both_resolvers!(remove_empty_dir);

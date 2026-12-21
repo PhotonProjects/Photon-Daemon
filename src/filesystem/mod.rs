@@ -398,6 +398,20 @@ impl Filesystem {
         blocking(move || inner.delete(&rel)).await
     }
 
+    /// Removes an empty directory (synchronous). The emptiness check and the
+    /// removal are one syscall, so an entry created meanwhile makes it fail
+    /// instead of being deleted with the directory (SFTP `RMDIR` semantics).
+    pub fn remove_empty_dir(&self, path: &str) -> Result<()> {
+        let rel = clean(path)?;
+        if rel.is_empty() {
+            return Err(FsError::BadRequest("cannot delete the server root".into()));
+        }
+        if self.inner.is_denied(&rel) {
+            return Err(FsError::Denylisted);
+        }
+        self.inner.remove_empty_dir(&rel)
+    }
+
     /// Changes the permission bits of a file or directory. `mode` is masked
     /// with `0o7777`. A final symlink is left untouched (no-op).
     pub async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
@@ -825,6 +839,18 @@ impl Inner {
         };
         self.add_usage(-to_i64(freed));
         Ok(())
+    }
+
+    fn remove_empty_dir(&self, rel: &str) -> Result<()> {
+        let root = self.open_root()?;
+        let (dir, name) = root.parent(rel)?;
+        self.guard().check_entry(&root, split_parent(rel).0, dir.as_fd(), name)?;
+        // An empty directory holds no accounted bytes: the usage is unchanged.
+        match rfs::unlinkat(&dir, name, AtFlags::REMOVEDIR) {
+            Ok(()) => Ok(()),
+            Err(Errno::NOTEMPTY) | Err(Errno::EXIST) => Err(FsError::BadRequest("directory not empty".into())),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn chmod(&self, rel: &str, mode: u32) -> Result<()> {

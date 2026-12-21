@@ -712,23 +712,27 @@ impl russh_sftp::server::Handler for SftpHandler {
         } else {
             self.require_write(Permission::Update, &path)?;
         }
-        // Mode and times go through the handle's descriptor, which works
-        // whatever its access mode. A size change needs a writable descriptor:
-        // a read only handle reopens the file by path for writing.
         self.blocking(move |fs| {
+            // A writable handle passed the denylist checks when it was opened.
+            // A read only handle proves nothing (reading a denied file, also
+            // through a symlink, is allowed): the changes go through a
+            // descriptor reopened for writing, which checks the denylist
+            // against the file really reached. It also allows size changes.
+            let reopened;
+            let target: &std::fs::File = if writable {
+                &file
+            } else {
+                reopened = fs.open(&path, OpenOptions { write: true, ..Default::default() })?;
+                &reopened
+            };
             if let Some(size) = changes.size {
-                if writable {
-                    resize(fs, &file, size)?;
-                } else {
-                    let f = fs.open(&path, OpenOptions { write: true, ..Default::default() })?;
-                    resize(fs, &f, size)?;
-                }
+                resize(fs, target, size)?;
             }
             if let Some(mode) = changes.mode {
-                file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                target.set_permissions(std::fs::Permissions::from_mode(mode))?;
             }
             if let Some(times) = changes.times
-                && let Err(e) = file.set_times(times)
+                && let Err(e) = target.set_times(times)
             {
                 tracing::debug!(path, error = %e, "unable to set file times");
             }
@@ -829,20 +833,13 @@ impl russh_sftp::server::Handler for SftpHandler {
         }
         self.require_write(Permission::Delete, &path)?;
         let p = path.clone();
-        // `Filesystem::delete` is recursive, so emptiness is checked first to
-        // keep the SFTP `RMDIR` semantics. An entry created between this check
-        // and the delete is removed with the directory.
         self.blocking(move |fs| {
             if !fs.metadata(&p, false)?.is_dir() {
                 return Err(FsError::NotDirectory);
             }
-            if !fs.read_dir_raw(&p)?.is_empty() {
-                return Err(FsError::BadRequest("directory not empty".to_string()));
-            }
-            Ok(())
+            fs.remove_empty_dir(&p)
         })
         .await?;
-        self.fs().delete(&path).await.map_err(fs_error)?;
         tracing::debug!(user = %self.ctx.username, server = %self.ctx.server_uuid(), path, "sftp directory deleted");
         self.record("server:sftp.delete", json!({ "files": [path] }));
         Ok(ok(id))

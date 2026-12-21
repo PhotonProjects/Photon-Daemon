@@ -321,6 +321,22 @@ async fn sftp_end_to_end() {
     // Egg denylist.
     assert_eq!(code(fs.write("/denied.txt", b"x").await), StatusCode::PermissionDenied);
     assert!(!data.join("denied.txt").exists());
+    // A denied file can be read, also through a symlink, but a read only handle
+    // opened through the link must not change its attributes.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(data.join("denied.txt"), "secret").unwrap();
+        std::fs::set_permissions(data.join("denied.txt"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink("denied.txt", data.join("to-denied")).unwrap();
+        let f = fs.open("/to-denied").await.unwrap();
+        let chmod = FileAttributes { permissions: Some(0o777), ..Default::default() };
+        assert_eq!(code(f.set_metadata(chmod).await), StatusCode::PermissionDenied);
+        let mode = std::fs::metadata(data.join("denied.txt")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "denied file mode changed through a symlink");
+        drop(f);
+        std::fs::remove_file(data.join("to-denied")).unwrap();
+        std::fs::remove_file(data.join("denied.txt")).unwrap();
+    }
 
     // Special files are never opened (a FIFO would block a thread).
     {
