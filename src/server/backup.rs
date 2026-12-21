@@ -340,31 +340,38 @@ impl Server {
         })
         .await?;
         self.events.daemon_message("Starting restoration of the backup, this may take a while...");
-        // The files are removed before the source is opened or downloaded (and before the
-        // restore host allowlist is checked): if that step fails, they are already gone.
+        // Open the source before touching the files: a missing archive, a host outside the
+        // allowlist or a failed download must leave the current files in place.
+        let source = match source {
+            RestoreSource::Local(path) => Opened::Local(
+                tokio::fs::File::open(&path)
+                    .await
+                    .with_context(|| format!("backup archive {} not found", path.display()))?
+                    .into_std()
+                    .await,
+            ),
+            RestoreSource::Remote(url) => {
+                check_restore_host(&url)?;
+                let res = restore_client()?.get(&url).send().await.context("unable to download the backup")?;
+                if !res.status().is_success() {
+                    bail!("unable to download the backup: HTTP {}", res.status());
+                }
+                Opened::Remote(res)
+            }
+        };
         if truncate {
             self.fs.truncate_root().await.context("unable to clear the server files")?;
         }
         match source {
-            RestoreSource::Local(path) => {
+            Opened::Local(f) => {
                 let me = self.clone();
                 tokio::task::spawn_blocking(move || -> Result<()> {
-                    let f = std::fs::File::open(&path)
-                        .with_context(|| format!("backup archive {} not found", path.display()))?;
                     archive::extract_tar_gz(me.filesystem(), "/", std::io::BufReader::with_capacity(256 * 1024, f))?;
                     Ok(())
                 })
                 .await??;
             }
-            RestoreSource::Remote(url) => {
-                // Only the initial URL is checked: redirects are followed without checking
-                // their host again. There is no overall timeout on the download.
-                check_restore_host(&url)?;
-                let http = crate::remote::http_client(None)?;
-                let res = http.get(&url).send().await.context("unable to download the backup")?;
-                if !res.status().is_success() {
-                    bail!("unable to download the backup: HTTP {}", res.status());
-                }
+            Opened::Remote(res) => {
                 // Downloaded chunks feed a blocking extractor through a bounded channel, so the
                 // download never runs ahead of the extraction by more than 32 chunks.
                 let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
@@ -404,6 +411,37 @@ impl Server {
         let _ = self.fs.disk_usage(false).await;
         Ok(())
     }
+}
+
+/// Restore source, opened before the server files are cleared.
+enum Opened {
+    Local(std::fs::File),
+    Remote(reqwest::Response),
+}
+
+/// HTTP client for S3 restores. Redirects are checked against the restore allowlist like the
+/// initial URL, and a stalled transfer fails instead of keeping the server in the restoring
+/// state forever.
+fn restore_client() -> Result<reqwest::Client> {
+    crate::utils::init_crypto();
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        match check_restore_host(attempt.url().as_str()) {
+            Ok(()) => attempt.follow(),
+            Err(e) => attempt.error(e.to_string()),
+        }
+    });
+    let mut b = reqwest::Client::builder()
+        .user_agent(format!("Photon Daemon/v{}", crate::VERSION))
+        .redirect(policy)
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(120));
+    if crate::remote::insecure() {
+        b = b.danger_accept_invalid_certs(true);
+    }
+    b.build().context("unable to build HTTP client")
 }
 
 /// Body of the S3 part of `len` bytes starting at `offset` in `path`.
