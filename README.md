@@ -43,13 +43,13 @@ unchanged. The code is an original implementation that reuses no Wings code.
 |---|---|
 | Servers | Creation, installation and reinstallation through an installer container. Sync with the Panel, deletion, suspension. State is saved to `states.json` and servers that were running are started again when the node boots. |
 | Power | start / stop / restart / kill, with one lock per server. Stop uses a console command, a signal, or `docker stop`. Crashed servers restart automatically, with a guard against restart loops. Startup completion is detected from a "done" line (plain text or `regex:`). |
-| Console | TTY attach, configurable flood throttling, history via `docker logs`. Commands can be sent through the API or the websocket. |
+| Console | TTY attach, configurable flood throttling (lines and bytes), history via `docker logs`. Commands can be sent through the API or the websocket. |
 | Statistics | Read directly from cgroups v2 (`memory.current`, `cpu.stat`, `/proc/<pid>/net/dev`), which costs far less than the `docker stats` stream. Falls back to the Docker API when needed. Disk usage is computed periodically. |
 | Files | List, read, write, rename, copy, create directories, delete, chmod and search. Compress and decompress tar, tar.gz, tar.bz2, tar.xz, tar.zst, zip, gz, bz2, xz, zst and lzip. Remote downloads (pull) report their progress. Multipart uploads; downloads through signed tokens. |
 | Backups | Local (`wings`) and S3 adapters; S3 uses a streamed multipart upload. SHA-1 checksum. Files are ignored according to the request, `.photonignore` or `.pteroignore`. A restore can truncate the directory first or merge, and can use another server's backup (`source_server`). Local archives are stored per server (`<backup_directory>/<server>/<backup>.tar.gz`); archives in the old flat layout are moved there when first accessed. Optional write speed limit. |
 | Transfers | Servers are streamed between nodes as tar.gz + SHA-256, with no intermediate file. Either side can cancel. |
 | Egg configs | Config files are rewritten before each boot: `properties`, `ini`, `yaml`, `json`, `xml`, `file`. Placeholders (`{{server.build.default.port}}`, `{{env.X}}`, `{{config.docker.interface}}`…), wildcards and `if_value` conditions are supported. |
-| WebSocket | JWT authentication with fine-grained permissions. Carries logs, stats, commands, power actions, and installation, backup and transfer events. Clients are told when their token is about to expire. Revocation is instant (`/api/deauthorize-user`, `ws/deny`) and previously issued tokens can no longer reconnect. Connections are limited per server and rate limited. |
+| WebSocket | JWT authentication with fine-grained permissions. Carries logs, stats, commands, power actions, and installation, backup and transfer events. Clients are told when their token is about to expire. Revocation is instant (`/api/deauthorize-user`, `ws/deny`) and previously issued tokens can no longer reconnect. Authenticated connections are limited per server, pending ones per address, and messages are rate limited. |
 | SFTP | Built-in SSH/SFTP server (russh). Password and public key authentication, both checked by the Panel. Enforces `file.*` permissions, read-only mode, quotas, the denylist, and connection limits per IP and per user. The Ed25519 host key is generated automatically. |
 | Activity | Activity log (console, power, SFTP…) saved to disk and sent to the Panel in batches. SFTP events are aggregated. |
 | TLS | HTTPS with your own certificates (reloaded without restart), or automatic certificates through ACME / Let's Encrypt (`--auto-tls`) renewed in the background. |
@@ -180,8 +180,9 @@ Additional options:
 |---|---|
 | `api.worker_threads` | Number of tokio worker threads (0 = automatic, between 2 and 4). |
 | `api.disable_remote_download` | Disables pulling files from remote URLs. |
-| `api.remote_download_allowlist` | Hosts allowed for remote pulls (empty = any public host). |
-| `api.trusted_proxies` | Proxies whose `X-Forwarded-For` header is trusted. |
+| `api.remote_download_allowlist` | Destinations allowed for remote pulls (empty = any public address). When set, the list is exhaustive: IP/CIDR entries match the resolved address and are the only way to reach private networks; host entries (`example.com`, subdomains included) allow that host's public addresses. |
+| `api.trusted_proxies` | Proxies (IPs or CIDRs) allowed to set `X-Forwarded-For`. The client address is the rightmost entry that is not a trusted proxy. |
+| `throttles.lines`, `throttles.bytes`, `throttles.line_reset_interval` | Console flood throttling: lines and bytes allowed per window (defaults `2000`, `0` = lines x 256, and `100` ms). |
 | `docker.native_stats` | Reads cgroups directly (default `true`). |
 | `system.backups.restore_host_allowlist` | Hosts allowed for S3 restores. |
 | `system.backups.remove_backups_on_server_delete` | Deletes local backups along with the server unless the Panel passes `?keep_backups=true` (default `false`). |
