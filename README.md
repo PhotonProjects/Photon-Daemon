@@ -269,7 +269,7 @@ ses sources, uniquement pour cette mesure.
 
 | | Photon Daemon | Wings | Écart |
 |---|---|---|---|
-| Taille du binaire | 16,5 Mo | 35,6 Mo | −54 % |
+| Taille du binaire | 16,9 Mo | 35,6 Mo | −53 % |
 | RSS au repos | 15,8 Mo | 31,1 Mo | −49 % |
 | CPU au repos | 0,00 % | 0,02 % | |
 | RSS en charge | 18,4 Mo | 44,0 Mo | −58 % |
