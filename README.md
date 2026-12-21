@@ -1,12 +1,7 @@
 <br>
 <p align="center">
-  <img src="https://cdn.ryvord.com/photon/logoDaemon.png" alt="Photon Daemon logo" width="400">
-</p>
-
-
-<br>
-
-Photon Daemon is the node daemon of **Photon Panel**. It runs the Docker
+  <img src="https://cdn.photonpanel.dev/logos/daemon.png" alt="Photon Daemon logo" width="400">
+</p>photonpanel.dev>logos/dton Daemon is the node daemon of **Photon Panel**. It runs the Docker
 containers of game servers, serves the HTTP/WebSocket API used by the Panel,
 and includes an SFTP server.
 
@@ -333,7 +328,7 @@ AGPL-3.0, see [LICENSE](LICENSE).
 ## Notice
 
 <div align="center">
-  <img src="https://cdn.ryvord.com/photon/dark-fox-no-ai-notice-transparent.png" alt="No AI Notice" width="600">
+  <img src="https://cdn.photonpanel.dev/notice/dark-fox-no-ai-notice-transparent.png" alt="No AI Notice" width="600">
   <p><a href="https://eniko.itch.io/cute-fox-no-ai-notice" target="_blank"><strong>No AI Notice</strong></a> by Kitsune Games Team</p>
 
 </div>
