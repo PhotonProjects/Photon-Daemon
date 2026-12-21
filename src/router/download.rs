@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 
 use axum::body::Body;
 use axum::extract::{Multipart, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::TryStreamExt;
 use serde::Deserialize;
@@ -100,6 +100,19 @@ impl UploadToken {
     }
 }
 
+/// Consumes a single use download token. `HEAD` requests (download managers, link previews
+/// probing the size) only check that it is still unused, so that the real download that
+/// follows does not fail with "already used".
+fn use_token(method: &Method, unique_id: &str, reg: &jwt::RegisteredClaims) -> Result<(), ApiError> {
+    if method == Method::HEAD {
+        if jwt::unique_id_used(unique_id) {
+            return Err(ApiError::forbidden(jwt::JwtError::AlreadyUsed.to_string()));
+        }
+        return Ok(());
+    }
+    jwt::consume_unique_id(unique_id, reg.exp).map_err(|e| ApiError::forbidden(e.to_string()))
+}
+
 /// Download tokens are single use, but consumed identifiers only live in
 /// memory: tokens issued before the daemon booted could be replayed.
 fn check_boot(reg: &jwt::RegisteredClaims) -> Result<(), ApiError> {
@@ -126,6 +139,7 @@ fn attachment(name: &str) -> HeaderValue {
 /// drops the body), so they consume the token too.
 pub async fn get_backup(
     State(state): State<AppState>,
+    method: Method,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Response> {
     let (reg, t): (_, BackupToken) = decode(&q)?;
@@ -135,7 +149,7 @@ pub async fn get_backup(
     check_boot(&reg)?;
     // Consumed before any lookup: a request that fails afterwards still uses
     // up the token.
-    jwt::consume_unique_id(&t.unique_id, reg.exp).map_err(|e| ApiError::forbidden(e.to_string()))?;
+    use_token(&method, &t.unique_id, &reg)?;
     if state.manager.get(&t.server_uuid).is_none() {
         return Err(ApiError::not_found("The requested resource does not exist on this instance."));
     }
@@ -159,13 +173,17 @@ pub async fn get_backup(
 
 /// `GET /download/file?token=`: streams a file of a server. Same token rules
 /// as `get_backup`, `HEAD` included.
-pub async fn get_file(State(state): State<AppState>, Query(q): Query<HashMap<String, String>>) -> ApiResult<Response> {
+pub async fn get_file(
+    State(state): State<AppState>,
+    method: Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
     let (reg, t): (_, FileToken) = decode(&q)?;
     if !has_scope(&t.scope, "file-download") {
         return Err(ApiError::forbidden("The provided token does not grant access to files."));
     }
     check_boot(&reg)?;
-    jwt::consume_unique_id(&t.unique_id, reg.exp).map_err(|e| ApiError::forbidden(e.to_string()))?;
+    use_token(&method, &t.unique_id, &reg)?;
     let s = state
         .manager
         .get(&t.server_uuid)
@@ -209,9 +227,15 @@ pub async fn post_upload(
     Query(q): Query<HashMap<String, String>>,
     mut multipart: Multipart,
 ) -> ApiResult<Response> {
-    let (_, t): (_, UploadToken) = decode(&q)?;
+    let (reg, t): (_, UploadToken) = decode(&q)?;
     if !t.grants_upload() {
         return Err(ApiError::forbidden("The provided token does not grant upload access."));
+    }
+    // Upload tokens are reusable until they expire (browsers send one request per file), so a
+    // revoked user could keep uploading with a token already issued: honour the revocations
+    // recorded by `/api/deauthorize-user` and refuse tokens older than the daemon.
+    if crate::events::token_denied(&t.server_uuid, &t.user_uuid, reg.iat) {
+        return Err(ApiError::forbidden("The provided token has been revoked."));
     }
     let s = state
         .manager

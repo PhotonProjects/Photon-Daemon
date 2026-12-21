@@ -160,6 +160,11 @@ pub fn consume_unique_id(unique_id: &str, expires_at: Option<i64>) -> Result<(),
     Ok(())
 }
 
+/// Returns true when a single use token identifier was already consumed, without consuming it.
+pub fn unique_id_used(unique_id: &str) -> bool {
+    !unique_id.is_empty() && used_store().lock().expect("token store poisoned").contains_key(unique_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
