@@ -1,14 +1,13 @@
 # Photon Daemon
 
-Photon Daemon est le démon de nœud de **Photon Panel**. Il pilote les conteneurs
-Docker des serveurs de jeu, expose l'API HTTP/WebSocket utilisée par le Panel et
-embarque un serveur SFTP.
+Photon Daemon is the node daemon of **Photon Panel**. It runs the Docker
+containers of game servers, serves the HTTP/WebSocket API used by the Panel,
+and includes an SFTP server.
 
-Il est écrit en **Rust** (tokio, axum, bollard, russh). L'objectif est de laisser
-un maximum de RAM, de CPU et d'E/S disque aux serveurs de jeu. Le protocole est
-compatible avec celui de Wings : un Panel qui parle à Wings peut parler à Photon
-Daemon sans modification. Le code est une implémentation originale ; aucune
-ligne de Wings n'a été reprise.
+It is written in **Rust** (tokio, axum, bollard, russh). The goal is to leave
+as much RAM, CPU and disk I/O as possible to the game servers. It speaks the
+Wings protocol, so a Panel that works with Wings works with Photon Daemon
+unchanged. The code is an original implementation that reuses no Wings code.
 
 ```
   ███████████      ███████████
@@ -27,79 +26,78 @@ ligne de Wings n'a été reprise.
   ███████████      ███████████
 ```
 
-## Sommaire
+## Contents
 
-- [Fonctionnalités](#fonctionnalités)
+- [Features](#features)
 - [Installation](#installation)
-- [Ligne de commande](#ligne-de-commande)
+- [Command line](#command-line)
 - [Configuration](#configuration)
 - [API](#api)
-- [Sécurité](#sécurité)
-- [Performances](#performances)
-- [Développement et tests](#développement-et-tests)
+- [Security](#security)
+- [Performance](#performance)
+- [Development and tests](#development-and-tests)
 
-## Fonctionnalités
+## Features
 
-| Domaine | Détails |
+| Area | Details |
 |---|---|
-| Serveurs | Création, installation et réinstallation via un conteneur d'installation, synchronisation avec le Panel, suppression, suspension. L'état est persisté (`states.json`) et les serveurs sont relancés au démarrage du nœud. |
-| Alimentation | start / stop / restart / kill avec verrou par serveur. Le stop peut se faire par commande, par signal ou par `docker stop`. Détection de crash avec redémarrage automatique et fenêtre anti-boucle. Détection de la ligne « done » (texte ou `regex:`). |
-| Console | Attache TTY. Throttling anti-flood configurable. Historique via `docker logs`. Envoi de commandes par l'API ou le websocket. |
-| Statistiques | Lecture native des cgroups v2 (`memory.current`, `cpu.stat`, `/proc/<pid>/net/dev`), bien moins coûteuse que le flux `docker stats`. Bascule automatique sur l'API Docker si besoin. Calcul périodique de l'espace disque. |
-| Fichiers | Listage, lecture, écriture, renommage, copie, création de dossiers, suppression, chmod, recherche, compression et décompression (tar, tar.gz, tar.bz2, tar.xz, tar.zst, zip, gz, bz2, xz, zst, lzip), téléchargement distant (pull) avec suivi de progression. Upload multipart et téléchargement par jeton signé. |
-| Sauvegardes | Adaptateur local (`wings`) et S3 (upload multipart en streaming). Somme de contrôle SHA-1. Fichiers ignorés via la requête, `.photonignore` ou `.pteroignore`. Restauration avec ou sans purge, y compris depuis la sauvegarde d'un autre serveur (`source_server`). Archives locales rangées par serveur (`<backup_directory>/<serveur>/<sauvegarde>.tar.gz`), l'ancien format à plat étant migré à la volée. Limite de débit configurable. |
-| Transferts | Transfert de serveur entre nœuds en streaming (tar.gz + SHA-256), sans fichier intermédiaire. Annulation possible des deux côtés. |
-| Configs d'egg | Réécriture des fichiers de configuration au démarrage : `properties`, `ini`, `yaml`, `json`, `xml`, `file`. Les placeholders sont supportés (`{{server.build.default.port}}`, `{{env.X}}`, `{{config.docker.interface}}`, …), ainsi que les wildcards et les conditions `if_value`. |
-| WebSocket | Authentification JWT, permissions granulaires, logs, stats, commandes, alimentation, événements d'installation, de sauvegarde et de transfert. Expiration du jeton signalée au client. Révocation instantanée (`/api/deauthorize-user`, `ws/deny`) : les jetons déjà émis ne permettent plus de se reconnecter. Limite de connexions par serveur, rate limiting. |
-| SFTP | Serveur SSH/SFTP intégré (russh). Authentification par mot de passe ou clé publique, déléguée au Panel. Permissions `file.*` appliquées, mode lecture seule, quotas, denylist, limites de connexions par IP et par utilisateur. Clé d'hôte Ed25519 générée automatiquement. |
-| Activité | Journal d'activité (console, alimentation, SFTP…) persisté sur disque et envoyé par lots au Panel. Les événements SFTP sont agrégés. |
-| TLS | HTTPS avec certificats fournis (rechargés à chaud) ou automatiques via ACME / Let's Encrypt (`--auto-tls`), avec renouvellement en arrière-plan. |
-| Système | Création de l'utilisateur système, réseau Docker dédié (IPv4/IPv6), fichiers `passwd`/`group` et `machine-id` pour les conteneurs, logrotate, fuseau horaire, mode rootless, notification systemd (`Type=notify`), négociation de la version de l'API Docker. |
+| Servers | Creation, installation and reinstallation through an installer container. Sync with the Panel, deletion, suspension. State is saved to `states.json` and servers that were running are started again when the node boots. |
+| Power | start / stop / restart / kill, with one lock per server. Stop uses a console command, a signal, or `docker stop`. Crashed servers restart automatically, with a guard against restart loops. Startup completion is detected from a "done" line (plain text or `regex:`). |
+| Console | TTY attach, configurable flood throttling, history via `docker logs`. Commands can be sent through the API or the websocket. |
+| Statistics | Read directly from cgroups v2 (`memory.current`, `cpu.stat`, `/proc/<pid>/net/dev`), which costs far less than the `docker stats` stream. Falls back to the Docker API when needed. Disk usage is computed periodically. |
+| Files | List, read, write, rename, copy, create directories, delete, chmod and search. Compress and decompress tar, tar.gz, tar.bz2, tar.xz, tar.zst, zip, gz, bz2, xz, zst and lzip. Remote downloads (pull) report their progress. Multipart uploads; downloads through signed tokens. |
+| Backups | Local (`wings`) and S3 adapters; S3 uses a streamed multipart upload. SHA-1 checksum. Files are ignored according to the request, `.photonignore` or `.pteroignore`. A restore can truncate the directory first or merge, and can use another server's backup (`source_server`). Local archives are stored per server (`<backup_directory>/<server>/<backup>.tar.gz`); archives in the old flat layout are moved there when first accessed. Optional write speed limit. |
+| Transfers | Servers are streamed between nodes as tar.gz + SHA-256, with no intermediate file. Either side can cancel. |
+| Egg configs | Config files are rewritten before each boot: `properties`, `ini`, `yaml`, `json`, `xml`, `file`. Placeholders (`{{server.build.default.port}}`, `{{env.X}}`, `{{config.docker.interface}}`…), wildcards and `if_value` conditions are supported. |
+| WebSocket | JWT authentication with fine-grained permissions. Carries logs, stats, commands, power actions, and installation, backup and transfer events. Clients are told when their token is about to expire. Revocation is instant (`/api/deauthorize-user`, `ws/deny`) and previously issued tokens can no longer reconnect. Connections are limited per server and rate limited. |
+| SFTP | Built-in SSH/SFTP server (russh). Password and public key authentication, both checked by the Panel. Enforces `file.*` permissions, read-only mode, quotas, the denylist, and connection limits per IP and per user. The Ed25519 host key is generated automatically. |
+| Activity | Activity log (console, power, SFTP…) saved to disk and sent to the Panel in batches. SFTP events are aggregated. |
+| TLS | HTTPS with your own certificates (reloaded without restart), or automatic certificates through ACME / Let's Encrypt (`--auto-tls`) renewed in the background. |
+| System | Creates the system user and a dedicated Docker network (IPv4/IPv6). Writes `passwd`/`group` and `machine-id` files for containers. Also sets up logrotate and the timezone, supports rootless mode, notifies systemd (`Type=notify`) and negotiates the Docker API version. |
 
 ## Installation
 
-### Prérequis
+### Requirements
 
-- Linux x86_64 ou aarch64 avec cgroups v2 (recommandé)
-- Docker Engine 20.10 ou plus récent
-- Rust 1.89 ou plus récent pour compiler
+- Linux x86_64 or aarch64, cgroups v2 recommended
+- Docker Engine 20.10 or newer
+- Rust 1.89 or newer to build
 
-### Compilation
+### Build
 
 ```bash
 cargo build --release
 sudo install -m 0755 target/release/photon-daemon /usr/local/bin/photon-daemon
 ```
 
-Le profil release active la LTO complète, `codegen-units = 1` et le strip des
-symboles. Le binaire n'a aucune dépendance système : TLS en Rust pur (rustls +
-ring) et compression en Rust pur.
+The release profile enables fat LTO and `codegen-units = 1`, and strips
+symbols. The binary needs no system library: TLS (rustls + ring) and
+compression are pure Rust.
 
-### Configuration du nœud
+### Node configuration
 
-Depuis le Panel, créez le nœud puis récupérez sa configuration :
+Create the node in the Panel, then fetch its configuration:
 
 ```bash
-sudo photon-daemon configure --panel-url https://panel.example.com --token <clé API> --node <id>
+sudo photon-daemon configure --panel-url https://panel.example.com --token <API key> --node <id>
 ```
 
-Vous pouvez aussi copier le `config.yml` fourni par le Panel dans
+You can also copy the `config.yml` provided by the Panel to
 `/etc/photon/config.yml`.
 
-### TLS automatique
+### Automatic TLS
 
 ```bash
 sudo photon-daemon --auto-tls --tls-hostname node.example.com [--acme-email admin@example.com]
 ```
 
-Le port 80 doit être joignable depuis Internet pendant l'émission et le
-renouvellement : un écouteur HTTP temporaire répond au challenge HTTP-01, puis
-s'arrête. Le certificat est mis en cache dans `<root_directory>/.tls/<hôte>/`
-et renouvelé quand il lui reste moins d'un tiers de sa durée de vie.
-`--acme-directory` permet d'utiliser une autre autorité ACME, par exemple
-l'environnement de staging de Let's Encrypt.
+Port 80 must be reachable from the internet while a certificate is issued or
+renewed. A temporary HTTP listener answers the HTTP-01 challenge, then stops.
+The certificate is cached in `<root_directory>/.tls/<hostname>/` and renewed
+once less than a third of its lifetime remains. Use `--acme-directory` for
+another ACME authority, such as the Let's Encrypt staging environment.
 
-### Service systemd
+### systemd service
 
 ```bash
 sudo cp contrib/photon-daemon.service /etc/systemd/system/
@@ -107,64 +105,64 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now photon-daemon
 ```
 
-## Ligne de commande
+## Command line
 
 ```
-photon-daemon [OPTIONS] [COMMANDE]
+photon-daemon [OPTIONS] [COMMAND]
 
-Commandes :
-  run          Démarre le démon (par défaut)
-  configure    Récupère la configuration du nœud depuis le Panel
-  diagnostics  Génère un rapport de diagnostic (optionnellement uploadé)
-  logs         Affiche les logs du démon ou l'installation d'un serveur
-  config       Inspecte et modifie la configuration
-  status       État du démon en cours et de ses serveurs
-  version      Informations de version
+Commands:
+  run          Start the daemon (default)
+  configure    Fetch the node configuration from the Panel
+  diagnostics  Generate a diagnostics report (optionally uploaded)
+  logs         Show the daemon logs or a server installation log
+  config       Inspect and edit the configuration
+  status       Status of the running daemon and its servers
+  version      Version information
 
-Options globales :
-  -c, --config <FICHIER>         Fichier de configuration [défaut : /etc/photon/config.yml] [env : PHOTON_CONFIG]
-  -d, --debug                    Logs de debug [env : PHOTON_DEBUG]
-      --ignore-certificate-errors  Accepte les certificats TLS invalides du Panel
-      --auto-tls                 Certificat TLS automatique (ACME) [env : PHOTON_AUTO_TLS]
-      --tls-hostname <HÔTE>      Nom d'hôte public du nœud, pour --auto-tls
-      --acme-email <EMAIL>       Contact du compte ACME
-      --acme-directory <URL>     Annuaire ACME [défaut : Let's Encrypt]
+Global options:
+  -c, --config <FILE>              Configuration file [default: /etc/photon/config.yml] [env: PHOTON_CONFIG]
+  -d, --debug                      Debug logging [env: PHOTON_DEBUG]
+      --ignore-certificate-errors  Accept invalid TLS certificates from the Panel
+      --auto-tls                   Automatic TLS certificate (ACME) [env: PHOTON_AUTO_TLS]
+      --tls-hostname <HOSTNAME>    Public hostname of the node, for --auto-tls
+      --acme-email <EMAIL>         Contact of the ACME account
+      --acme-directory <URL>       ACME directory [default: Let's Encrypt]
 ```
 
-Exemples :
+Examples:
 
 ```bash
-photon-daemon logs -n 200 -f                 # suit le journal du démon
-photon-daemon logs --level warn --grep sftp  # filtre par niveau et par texte
-photon-daemon logs --install <uuid>          # journal d'installation d'un serveur
+photon-daemon logs -n 200 -f                 # follow the daemon log
+photon-daemon logs --level warn --grep sftp  # filter by level and text
+photon-daemon logs --install <uuid>          # installation log of a server
 
-photon-daemon config show                    # configuration, secrets masqués
+photon-daemon config show                    # configuration, secrets masked
 photon-daemon config show --reveal --format json
 photon-daemon config get api.port
 photon-daemon config set system.sftp.bind_port 2022
 photon-daemon config validate
-photon-daemon config edit                    # ouvre $EDITOR puis valide
-photon-daemon config init                    # écrit une configuration par défaut
+photon-daemon config edit                    # open $EDITOR, then validate
+photon-daemon config init                    # write a default configuration
 photon-daemon config path
 
-photon-daemon status                         # état du démon et tableau des serveurs
+photon-daemon status                         # daemon status and server table
 photon-daemon status --json
 
-photon-daemon diagnostics                    # rapport sur la sortie standard
-photon-daemon diagnostics -o rapport.txt
-photon-daemon diagnostics --upload           # upload sur un pastebin compatible hastebin
+photon-daemon diagnostics                    # report on stdout
+photon-daemon diagnostics -o report.txt
+photon-daemon diagnostics --upload           # upload to a hastebin-compatible pastebin
 ```
 
-Les logs du démon sont écrits dans `<log_directory>/daemon.log`, par défaut
-`/var/log/photon/daemon.log`. Le niveau se règle avec `PHOTON_LOG` (ou
-`RUST_LOG`), par exemple `PHOTON_LOG=photon_daemon=trace`.
+Daemon logs are written to `<log_directory>/daemon.log`, which defaults to
+`/var/log/photon/daemon.log`. Set the level with `PHOTON_LOG` (or `RUST_LOG`),
+for example `PHOTON_LOG=photon_daemon=trace`.
 
 ## Configuration
 
-Le fichier `config.yml` reprend le format de Wings ; les clés produites par le
-Panel sont acceptées telles quelles. Valeurs par défaut propres à Photon :
+`config.yml` uses the Wings format, and the keys generated by the Panel are
+accepted as they are. Defaults specific to Photon:
 
-| Clé | Défaut |
+| Key | Default |
 |---|---|
 | `system.root_directory` | `/var/lib/photon` |
 | `system.data` | `/var/lib/photon/volumes` |
@@ -176,133 +174,145 @@ Panel sont acceptées telles quelles. Valeurs par défaut propres à Photon :
 | `system.sftp.bind_port` | `2022` |
 | `docker.network.name` | `photon_nw` (bridge `photon0`, `172.18.0.0/16`) |
 
-Options supplémentaires :
+Additional options:
 
-| Clé | Rôle |
+| Key | Purpose |
 |---|---|
-| `api.worker_threads` | Nombre de threads tokio (0 = automatique, entre 2 et 4). |
-| `api.disable_remote_download` | Désactive le pull d'URL distantes. |
-| `api.remote_download_allowlist` | Domaines autorisés pour le pull (vide = tous les hôtes publics). |
-| `api.trusted_proxies` | Proxys dont l'en-tête `X-Forwarded-For` est pris en compte. |
-| `docker.native_stats` | Lit les cgroups directement (par défaut `true`). |
-| `system.backups.restore_host_allowlist` | Hôtes autorisés pour la restauration S3. |
-| `system.backups.remove_backups_on_server_delete` | Supprime les sauvegardes locales avec le serveur, sauf si le Panel passe `?keep_backups=true` (défaut `false`). |
-| `system.sftp.max_connections_per_user` | Sessions SFTP simultanées par utilisateur. |
-| `system.sftp.max_authenticating_connections_per_ip` | Connexions non authentifiées par IP (défaut 10). |
+| `api.worker_threads` | Number of tokio worker threads (0 = automatic, between 2 and 4). |
+| `api.disable_remote_download` | Disables pulling files from remote URLs. |
+| `api.remote_download_allowlist` | Hosts allowed for remote pulls (empty = any public host). |
+| `api.trusted_proxies` | Proxies whose `X-Forwarded-For` header is trusted. |
+| `docker.native_stats` | Reads cgroups directly (default `true`). |
+| `system.backups.restore_host_allowlist` | Hosts allowed for S3 restores. |
+| `system.backups.remove_backups_on_server_delete` | Deletes local backups along with the server unless the Panel passes `?keep_backups=true` (default `false`). |
+| `system.sftp.max_connections_per_user` | Concurrent SFTP sessions per user. |
+| `system.sftp.max_authenticating_connections_per_ip` | Unauthenticated connections per IP (default 10). |
 
 ## API
 
-Les routes sont celles attendues par le Panel :
+These are the routes the Panel expects:
 
-- Système et nœud : `GET /api/system` (`?v=2` pour la version détaillée),
+- System and node: `GET /api/system` (`?v=2` for the detailed version),
   `/api/system/utilization`, `/api/system/ips`, `/api/system/docker/disk`,
   `DELETE /api/system/docker/image/prune`, `GET /api/diagnostics`,
   `POST /api/update`, `GET|POST /api/servers`, `POST /api/deauthorize-user`.
-- Serveur (`/api/servers/{uuid}`) : `GET`, `DELETE` (`?keep_backups=`),
-  `logs`, `install-logs`, `power`, `commands`, `install`, `reinstall`, `sync`,
+- Server (`/api/servers/{uuid}`): `GET`, `DELETE` (`?keep_backups=`), `logs`,
+  `install-logs`, `power`, `commands`, `install`, `reinstall`, `sync`,
   `ws/deny`, `ws` (websocket).
-- Transferts : `POST|DELETE /api/servers/{uuid}/transfer`,
-  `POST /api/transfers` (réception), `DELETE /api/transfers/{uuid}`.
-- Sauvegardes : `POST /api/servers/{uuid}/backup`,
+- Transfers: `POST|DELETE /api/servers/{uuid}/transfer`, `POST /api/transfers`
+  (incoming), `DELETE /api/transfers/{uuid}`.
+- Backups: `POST /api/servers/{uuid}/backup`,
   `POST /api/servers/{uuid}/backup/{backup}/restore`,
   `DELETE /api/servers/{uuid}/backup/{backup}`,
   `DELETE /api/servers/{uuid}/deleteAllBackups`,
-  `DELETE /api/backups/{serveur}/{backup}` (sauvegarde conservée après
-  suppression du serveur).
-- Fichiers (`/api/servers/{uuid}/files/…`) : `contents`, `list-directory`,
+  `DELETE /api/backups/{server}/{backup}` (a backup kept after its server was
+  deleted).
+- Files (`/api/servers/{uuid}/files/…`): `contents`, `list-directory`,
   `rename`, `copy`, `write`, `create-directory`, `delete`, `compress`,
   `decompress`, `chmod`, `search`, `pull` (GET/POST/DELETE).
-- Accès par jeton signé : `GET|HEAD /download/backup`,
-  `GET|HEAD /download/file`, `POST /upload/file`.
+- Signed token access: `GET|HEAD /download/backup`, `GET|HEAD /download/file`,
+  `POST /upload/file`.
 
-Les routes ajoutées par Pelican (diagnostics, journaux d'installation,
-gestion des sauvegardes conservées) sont incluses.
+The routes added by Pelican (diagnostics, installation logs, kept backups)
+are included.
 
-Toutes les routes `/api/*`, sauf le websocket et la réception de transfert,
-exigent `Authorization: Bearer <token>` (le jeton du nœud). La comparaison se
-fait en temps constant. Dans l'autre sens, le démon s'authentifie auprès du
-Panel avec `Bearer <token_id>.<token>`.
+Every `/api/*` route except the websocket and incoming transfers requires
+`Authorization: Bearer <token>`, the node token, compared in constant time.
+In the other direction, the daemon authenticates to the Panel with
+`Bearer <token_id>.<token>`.
 
-## Sécurité
+## Security
 
-- **Sandbox du système de fichiers** : chaque accès est résolu avec
-  `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`, ce qui bloque les
-  symlinks qui sortent du volume, les `..` et les attaques de type TOCTOU. Les
-  archives sont extraites avec les mêmes garanties (pas de zip-slip).
-- **SSRF** : le pull distant filtre les adresses à la résolution DNS
-  (loopback, privées, link-local, metadata cloud…) et à chaque redirection.
-- **JWT** : HS256 uniquement, `exp`/`nbf` vérifiés, `unique_id` à usage
-  unique pour les téléchargements, `scope` vérifié s'il est présent, `jti`
-  révocables. Après `/api/deauthorize-user`, tous les jetons émis jusque-là
-  pour l'utilisateur sont refusés. Les jetons émis avant le démarrage du
-  démon sont refusés, car les révocations ne survivent pas à un redémarrage.
-- **Configuration des eggs** : les placeholders `{{config.*}}` n'exposent
-  jamais le jeton du nœud, les identifiants de registre ni la clé TLS.
-- **Conteneurs** : `no-new-privileges`, capacités réduites, limite de PIDs,
-  `/tmp` en tmpfs, utilisateur non root, montages restreints à
-  `allowed_mounts`.
-- **SFTP** : aucun shell, exec ni forwarding ; délai après chaque échec
-  d'authentification ; limites par IP.
-- **Configuration** : fichier écrit atomiquement en mode `0600` ; secrets
-  masqués dans `config show`, les diagnostics et les logs.
+- **Filesystem sandbox**: every access is resolved with
+  `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`. This blocks symlinks
+  leaving the volume, `..` components and TOCTOU races. Archives are extracted
+  with the same guarantees, so zip-slip is not possible.
+- **SSRF**: remote pulls filter addresses when DNS is resolved and again on
+  every redirect. Loopback, private, link-local and cloud metadata addresses
+  are refused.
+- **JWT**:
+  - Only HS256 is accepted, and `exp`/`nbf` are checked.
+  - Download tokens carry a single-use `unique_id`.
+  - `scope` is checked when present.
+  - Tokens can be revoked by `jti`.
+  - After `/api/deauthorize-user`, every token issued to that user up to that
+    moment is refused.
+  - Tokens issued before the daemon started are refused, because revocations
+    do not survive a restart.
+- **Egg configs**: `{{config.*}}` placeholders never expose the node token,
+  registry credentials or the TLS key.
+- **Containers**: `no-new-privileges`, reduced capabilities, PID limit, `/tmp`
+  as tmpfs, non-root user. Mounts are restricted to `allowed_mounts`.
+- **SFTP**: no shell, exec or forwarding. Each failed authentication adds a
+  delay, and connections are limited per IP.
+- **Configuration**: the file is written atomically with mode `0600`. Secrets
+  are masked in `config show`, diagnostics and logs.
 
-## Performances
+## Performance
 
-- Runtime tokio limité à 2–4 workers par défaut. Le travail bloquant (fichiers,
-  archives) part sur le pool dédié.
-- Allocateur système réglé : 2 arènes glibc au lieu de 8 par cœur, et la
-  mémoire libérée est rendue au système toutes les 2 minutes. mimalloc reste
-  disponible avec `--features mimalloc`, mais coûte environ 10 Mo de RSS au
-  repos.
-- Stats lues dans les cgroups au lieu d'un flux HTTP Docker par serveur.
-- Compression, archives, sauvegardes et transferts en streaming : pas de copie
-  intermédiaire sur disque ni en mémoire.
-- TLS rustls/ring, sans OpenSSL.
+- The tokio runtime uses 2–4 worker threads by default. Blocking work (files,
+  archives) runs on the dedicated blocking pool.
+- The system allocator is tuned: glibc gets 2 arenas instead of 8 per core,
+  and freed memory is returned to the OS every 2 minutes. mimalloc is still
+  available with `--features mimalloc`, but costs about 10 MiB of RSS at idle.
+- Stats are read from cgroups instead of one Docker HTTP stream per server.
+- Compression, archives, backups and transfers are streamed, with no
+  intermediate copy on disk or in memory.
+- TLS uses rustls/ring; there is no OpenSSL.
 
-### Comparaison avec Wings
+### Comparison with Wings
 
-Mesures prises avec `tests/e2e/bench.py`, sur la même machine (Debian 13,
-Docker 26, 10 threads), le même faux Panel et la même charge. Charge : 5
-serveurs qui écrivent chacun 10 lignes de console par seconde, et 2 clients
-websocket par serveur (~108 messages/s diffusés). Wings a été compilé depuis
-ses sources, uniquement pour cette mesure.
+Both daemons were measured with `tests/e2e/bench.py` under the same
+conditions:
 
-| | Photon Daemon | Wings | Écart |
+- **Machine:** Debian 13, Docker 26, 10 threads.
+- **Panel:** the same mock Panel for both.
+- **Workload:** 5 servers, each printing 10 console lines per second, with 2
+  websocket clients per server (about 108 messages broadcast per second).
+
+Wings was built from source, only for this measurement.
+
+| | Photon Daemon | Wings | Difference |
 |---|---|---|---|
-| Taille du binaire | 16,9 Mo | 35,6 Mo | −53 % |
-| RSS au repos | 15,8 Mo | 31,1 Mo | −49 % |
-| CPU au repos | 0,00 % | 0,02 % | |
-| RSS en charge | 18,4 Mo | 44,0 Mo | −58 % |
-| CPU en charge | 1,97 % | 3,27 % | −40 % |
+| Binary size | 16.9 MiB | 35.6 MiB | −53% |
+| Idle RSS | 15.8 MiB | 31.1 MiB | −49% |
+| Idle CPU | 0.00% | 0.02% | |
+| RSS under load | 18.4 MiB | 44.0 MiB | −58% |
+| CPU under load | 1.97% | 3.27% | −40% |
 
-Au repos, environ 13 Mo de la RSS de Photon sont des pages du binaire,
-partagées et récupérables par le noyau. La mémoire anonyme ne fait qu'environ
-2 Mo.
+At idle, about 13 MiB of Photon's RSS are pages of the binary itself, which
+are shared and can be reclaimed by the kernel. Anonymous memory is only about
+2 MiB.
 
-## Développement et tests
+## Development and tests
 
 ```bash
-cargo test                  # tests unitaires et d'intégration
+cargo test                  # unit and integration tests
 cargo clippy --all-targets
 ```
 
-Une suite de bout en bout est fournie dans `tests/e2e/`. Elle démarre un faux
-Panel (`mock_panel.py`) et deux nœuds, puis teste l'installation,
-l'alimentation (crash compris), le websocket (permissions, origine,
-révocation), les fichiers, la sandbox (symlinks, zip-slip, quotas, denylist),
-les jetons de téléchargement, le SSRF, les sauvegardes locales et S3, la mise à
-jour de la configuration par le Panel, la suspension, la réinstallation, le
-SFTP, l'envoi de l'activité, la reprise des conteneurs après redémarrage du
-démon, le transfert entre nœuds, la CLI, le TLS et l'arrêt propre.
+An end-to-end suite lives in `tests/e2e/`. It starts a mock Panel
+(`mock_panel.py`) and two nodes, then tests:
+
+- installation and power actions, including crash detection;
+- the websocket: permissions, origin checks and revocation;
+- file operations and the sandbox: symlinks, zip-slip, quotas, denylist;
+- download tokens and SSRF protection;
+- local and S3 backups;
+- configuration updates from the Panel, suspension and reinstallation;
+- SFTP and activity upload;
+- re-attaching to running containers after a daemon restart;
+- transfers between nodes;
+- the CLI, TLS (including ACME against Pebble) and graceful shutdown.
 
 ```bash
 cargo build --release
 sudo python3 tests/e2e/run.py --bin target/release/photon-daemon
 ```
 
-Elle nécessite Docker, `python3-requests`, `python3-websockets`, `sshpass` et
+It requires Docker, `python3-requests`, `python3-websockets`, `sshpass` and
 `openssh-client`.
 
-## Licence
+## License
 
-AGPL-3.0, voir [LICENSE](LICENSE).
+AGPL-3.0, see [LICENSE](LICENSE).
