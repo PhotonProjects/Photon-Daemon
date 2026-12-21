@@ -9,10 +9,11 @@ use super::{Cli, ConfigureArgs};
 use crate::config::Config;
 
 /// Asks for a value on the terminal. Fails when stdin is not a terminal, so
-/// scripted runs must pass every value as a flag.
-fn prompt(label: &str, secret: bool) -> Result<String> {
+/// scripted runs must pass every value as a flag; `flag` is the long option
+/// that provides the value, named in that error.
+fn prompt(label: &str, flag: &str, secret: bool) -> Result<String> {
     if !std::io::stdin().is_terminal() {
-        bail!("missing --{} (no terminal available to prompt for it)", label.to_lowercase().replace(' ', "-"));
+        bail!("missing --{flag} (no terminal available to prompt for it)");
     }
     print!("\x1b[1m{label}:\x1b[0m ");
     std::io::stdout().flush()?;
@@ -32,7 +33,8 @@ fn prompt(label: &str, secret: bool) -> Result<String> {
 
 pub fn run(cli: &Cli, a: &ConfigureArgs) -> Result<()> {
     if cli.config.exists() && !a.r#override {
-        let answer = prompt(&format!("{} already exists, overwrite it? [y/N]", cli.config.display()), false)?;
+        let answer =
+            prompt(&format!("{} already exists, overwrite it? [y/N]", cli.config.display()), "override", false)?;
         // French answers (`o`, `oui`) are accepted too.
         if !matches!(answer.to_lowercase().as_str(), "y" | "yes" | "o" | "oui") {
             println!("Aborted, configuration left untouched.");
@@ -41,15 +43,15 @@ pub fn run(cli: &Cli, a: &ConfigureArgs) -> Result<()> {
     }
     let panel = match &a.panel_url {
         Some(p) => p.clone(),
-        None => prompt("Panel URL", false)?,
+        None => prompt("Panel URL", "panel-url", false)?,
     };
     let token = match &a.token {
         Some(t) => t.clone(),
-        None => prompt("API token", true)?,
+        None => prompt("API token", "token", true)?,
     };
     let node = match &a.node {
         Some(n) => n.clone(),
-        None => prompt("Node ID", false)?,
+        None => prompt("Node ID", "node", false)?,
     };
     let panel = panel.trim().trim_end_matches('/').to_string();
     if !(panel.starts_with("http://") || panel.starts_with("https://")) {

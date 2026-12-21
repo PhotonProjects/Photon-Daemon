@@ -502,39 +502,21 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("unable to read configuration file {}", path.display()))?;
-        let mut cfg: Config = serde_yaml::from_str(&raw)
-            .with_context(|| format!("unable to parse configuration file {}", path.display()))?;
+        Self::parse(&raw).with_context(|| format!("unable to parse configuration file {}", path.display()))
+    }
+
+    /// Parses the content of a configuration file and normalises it, as
+    /// [`Config::load`] does.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let mut cfg: Config = serde_yaml::from_str(raw)?;
         cfg.normalize();
         Ok(cfg)
     }
 
-    /// Writes the configuration to disk atomically with `0600` permissions:
-    /// the content goes to a sibling file with the `.yml.tmp` extension, is
-    /// synced, then renamed over the target, so a crash leaves either the old
-    /// or the new file. Missing parent directories are created.
+    /// Writes the configuration to disk (see [`write_atomic`]).
     pub fn save(&self, path: &Path) -> Result<()> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("unable to create directory {}", parent.display()))?;
-        }
         let data = serde_yaml::to_string(self).context("unable to serialize configuration")?;
-        let tmp = path.with_extension("yml.tmp");
-        {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .with_context(|| format!("unable to write {}", tmp.display()))?;
-            f.write_all(data.as_bytes())?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, path).with_context(|| format!("unable to write {}", path.display()))?;
-        Ok(())
+        write_atomic(path, data.as_bytes())
     }
 
     /// Cleans up values that are commonly entered in a slightly wrong format,
@@ -564,14 +546,22 @@ impl Config {
     /// Fatal problems are returned as an error; the `Ok` value lists
     /// non-fatal warnings to log.
     pub fn validate(&self) -> Result<Vec<String>> {
-        let mut warnings = Vec::new();
         if self.token.is_empty() || self.token_id.is_empty() {
             bail!("the node token is missing (token / token_id), run `photon-daemon configure`");
         }
         if self.remote.is_empty() {
             bail!("the Panel URL (remote) is missing, run `photon-daemon configure`");
         }
-        if !(self.remote.starts_with("http://") || self.remote.starts_with("https://")) {
+        self.validate_values()
+    }
+
+    /// The checks of [`Config::validate`] that apply to the values present,
+    /// without requiring the node token and the Panel URL. A configuration
+    /// written by `config init` has neither and is filled in one `config set`
+    /// at a time, which must still refuse malformed values.
+    pub fn validate_values(&self) -> Result<Vec<String>> {
+        let mut warnings = Vec::new();
+        if !self.remote.is_empty() && !(self.remote.starts_with("http://") || self.remote.starts_with("https://")) {
             bail!("the Panel URL must start with http:// or https:// (got {:?})", self.remote);
         }
         if self.api.ssl.enabled && (self.api.ssl.cert.is_empty() || self.api.ssl.key.is_empty()) {
@@ -580,7 +570,7 @@ impl Config {
         if self.remote.starts_with("http://") {
             warnings.push("the Panel is reached over plain HTTP, tokens are sent unencrypted".into());
         }
-        if self.token.len() < 32 {
+        if !self.token.is_empty() && self.token.len() < 32 {
             warnings.push("the node token is unusually short".into());
         }
         for dir in [&self.system.root_directory, &self.system.data, &self.system.backup_directory] {
@@ -671,6 +661,44 @@ mod secrets_tests {
         assert!(!s.contains("very-secret") && !s.contains("\"pw\"") && !s.contains("tid"));
         assert!(c.as_json()["docker"]["network"]["interface"].is_string());
     }
+}
+
+/// Replaces the configuration file at `path` with `data`, atomically and with
+/// mode `0600` since it holds the node token: the content goes to a sibling
+/// file with the `.yml.tmp` extension, is synced, then renamed over the
+/// target, so a crash leaves either the old or the new file. Missing parent
+/// directories are created.
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("unable to create directory {}", parent.display()))?;
+    }
+    let tmp = path.with_extension("yml.tmp");
+    // A temporary file left behind by an interrupted write keeps its owner and
+    // mode, and the rename would carry them over to the configuration: always
+    // start from a new file (`create_new` also refuses to follow a symlink).
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("unable to remove {}", tmp.display())),
+    }
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("unable to write {}", tmp.display()))?;
+        // The creation mode is filtered by the umask.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("unable to set the permissions of {}", tmp.display()))?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("unable to write {}", path.display()))?;
+    Ok(())
 }
 
 /// Keeps the first four characters followed by a fixed run of asterisks, so
@@ -791,5 +819,36 @@ remote: 'https://panel.example.com/'
         assert_eq!(yaml_get(&v, "system.sftp.bind_port").unwrap().as_u64(), Some(2222));
         let c: Config = serde_yaml::from_value(v).unwrap();
         assert_eq!(c.api.port, 9090);
+    }
+
+    #[test]
+    fn save_replaces_stale_temp_file_with_private_one() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yml");
+        let tmp = dir.path().join("config.yml.tmp");
+        std::fs::write(&tmp, "stale").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let cfg = Config { token: "secret".into(), ..Default::default() };
+        cfg.save(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!tmp.exists());
+        assert_eq!(Config::load(&path).unwrap().token, "secret");
+    }
+
+    #[test]
+    fn validate_values_skips_only_missing_credentials() {
+        let fresh = Config::default();
+        assert!(fresh.validate().is_err());
+        assert!(fresh.validate_values().is_ok());
+
+        let bad_remote = Config { remote: "ftp://panel.example.com".into(), ..Default::default() };
+        assert!(bad_remote.validate_values().is_err());
+        let mut ssl = Config::default();
+        ssl.api.ssl.enabled = true;
+        assert!(ssl.validate_values().is_err());
     }
 }
