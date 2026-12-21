@@ -755,9 +755,11 @@ def t_tls():
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
                     "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", d + "/key.pem", "-out", d + "/cert.pem"], check=True, capture_output=True)
     stop_daemon("node2")
-    cli("node2", "config", "set", "api.ssl.enabled", "true")
+    # TLS cannot be enabled before the certificate and key are set
+    assert cli("node2", "config", "set", "api.ssl.enabled", "true", check_rc=False).returncode != 0
     cli("node2", "config", "set", "api.ssl.cert", d + "/cert.pem")
     cli("node2", "config", "set", "api.ssl.key", d + "/key.pem")
+    cli("node2", "config", "set", "api.ssl.enabled", "true")
     logf = open(os.path.join(WORK, "node2.out"), "ab")
     PROCS["node2"] = subprocess.Popen([BIN, "-c", config_path("node2")], stdout=logf, stderr=subprocess.STDOUT)
     url = "https://127.0.0.1:8081/api/system"
