@@ -66,7 +66,8 @@ def run_one(name, binary, servers, measure_secs):
     shutil.rmtree(base, ignore_errors=True)
     R.WORK = base
     os.makedirs(base)
-    R.NODES["bench"] = {"api": 8080, "sftp": 2022, "token_id": "benchid", "token": "bench-secret-" + "c" * 40}
+    R.NODES["bench"] = {"api": R.pick_port(8080), "sftp": 0, "token_id": "benchid", "token": "bench-secret-" + "c" * 40}
+    R.NODES["bench"]["sftp"] = R.pick_port(2022, {R.NODES["bench"]["api"]})
     R.mock("POST", "/_mock/token", json={"token": "benchid." + R.NODES["bench"]["token"], "node": "bench"})
     R.write_config("bench")
     # Use a dedicated network so that different daemons never collide.
@@ -149,10 +150,12 @@ def main():
     ap.add_argument("--seconds", type=int, default=60)
     a = ap.parse_args()
     os.makedirs(WORK, exist_ok=True)
-    panel = subprocess.Popen([sys.executable, "-I", os.path.join(R.HERE, "mock_panel.py"), "--port", "8090"],
+    R.PANEL_PORT = R.pick_port(R.PANEL_PORT)
+    R.PANEL = "http://127.0.0.1:{}".format(R.PANEL_PORT)
+    panel = subprocess.Popen([sys.executable, "-I", os.path.join(R.HERE, "mock_panel.py"), "--port", str(R.PANEL_PORT)],
                              stdout=open(os.path.join(WORK, "panel.out"), "w"), stderr=subprocess.STDOUT)
     try:
-        R.wait_for(lambda: R.port_open(8090), 10, what="mock panel")
+        R.wait_for(lambda: R.port_open(R.PANEL_PORT), 10, what="mock panel")
         R.build_image()
         results = {}
         for d in a.daemon:

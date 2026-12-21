@@ -319,8 +319,10 @@ cargo build --release
 sudo python3 tests/e2e/run.py --bin target/release/photon-daemon
 ```
 
-It requires Docker, `python3-requests`, `python3-websockets`, `sshpass` and
-`openssh-client`.
+It requires root, Docker, `python3-requests`, `openssh-client` and `openssl`;
+the rest comes from the Python standard library. Missing requirements are
+reported before anything starts, and the default ports (8080, 8081, 8090,
+2022, 2023) are replaced by free ones when another program uses them.
 
 ## License
 

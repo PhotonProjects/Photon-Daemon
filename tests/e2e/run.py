@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end test suite for Photon Daemon.
 
-Needs root, a running Docker engine, python3-requests and python3-websockets.
+Needs root, a running Docker engine, python3-requests, openssh-client and
+openssl; everything else comes from the Python standard library. The
+requirements are checked before anything starts.
+
 It starts a mock Panel and two daemons (two "nodes") on the local machine,
 then drives everything through the public interfaces: HTTP API, websocket,
 SFTP and the CLI.
@@ -18,6 +21,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -25,16 +29,22 @@ import time
 import traceback
 import uuid as uuidlib
 
-import requests
-import urllib3
+try:
+    import requests
+    import urllib3
+except ImportError:
+    sys.exit("python3-requests is missing: sudo apt install python3-requests")
 
 urllib3.disable_warnings()
-from websockets.sync.client import connect as ws_connect
-from websockets.exceptions import ConnectionClosed
+from wsclient import ConnectionClosed  # noqa: E402
+from wsclient import connect as ws_connect  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = "/tmp/photon-e2e"
-PANEL = "http://127.0.0.1:8090"
+# Default ports; main() swaps any port already taken on this machine for a
+# free one (see pick_ports).
+PANEL_PORT = 8090
+PANEL = "http://127.0.0.1:{}".format(PANEL_PORT)
 IMAGE = "photon-e2e:latest"
 
 NODES = {
@@ -112,6 +122,11 @@ def panel_requests(path_part, method=None):
 
 def config_path(node):
     return os.path.join(WORK, node, "config.yml")
+
+
+def base(node, scheme="http"):
+    """Base URL of a node's API, e.g. http://127.0.0.1:8080."""
+    return "{}://127.0.0.1:{}".format(scheme, NODES[node]["api"])
 
 
 def cli(node, *args, check_rc=True, timeout=60):
@@ -233,11 +248,28 @@ def write_config(node):
         json.dump(cfg, f)  # JSON is valid YAML
 
 
+def log_tail(node, lines=25):
+    try:
+        with open(os.path.join(WORK, node + ".out"), "rb") as f:
+            return "\n".join(f.read().decode(errors="replace").splitlines()[-lines:])
+    except OSError:
+        return "(no log)"
+
+
 def start_daemon(node):
     logf = open(os.path.join(WORK, node + ".out"), "ab")
     p = subprocess.Popen([BIN, "-c", config_path(node)], stdout=logf, stderr=subprocess.STDOUT)
     PROCS[node] = p
-    wait_for(lambda: api(node, "GET", "/api/system").status_code == 200, timeout=60, what=node + " api")
+
+    # A daemon that exits at boot (Docker network conflict, port in use...)
+    # stops the wait right away, and its log explains why.
+    try:
+        wait_for(lambda: p.poll() is not None or api(node, "GET", "/api/system").status_code == 200, timeout=60, what=node + " api")
+    except AssertionError as e:
+        raise AssertionError("{}\nlast lines of the {} log:\n{}".format(e, node, log_tail(node))) from None
+    if p.poll() is not None:
+        PROCS.pop(node, None)
+        raise AssertionError("{} exited with code {} during startup:\n{}".format(node, p.returncode, log_tail(node)))
     wait_for(lambda: port_open(NODES[node]["sftp"]), timeout=10, what=node + " sftp")
     return p
 
@@ -255,8 +287,6 @@ def stop_daemon(node, sig=signal.SIGTERM, timeout=60):
 
 
 def port_open(port):
-    import socket
-
     s = socket.socket()
     s.settimeout(0.5)
     try:
@@ -321,7 +351,7 @@ S1 = str(uuidlib.uuid4())
 def t_cli_basics():
     assert cli("node1", "version").stdout.strip() != ""
     assert cli("node1", "config", "validate").returncode == 0
-    assert cli("node1", "config", "get", "api.port").stdout.strip() == "8080"
+    assert cli("node1", "config", "get", "api.port").stdout.strip() == str(NODES["node1"]["api"])
     cli("node1", "config", "set", "system.websocket_log_count", "120")
     assert cli("node1", "config", "get", "system.websocket_log_count").stdout.strip() == "120"
     p = cli("node1", "config", "set", "system.no_such_key", "1", check_rc=False)
@@ -344,7 +374,7 @@ def t_cli_configure():
 
 def t_api_auth():
     assert api("node1", "GET", "/api/system").status_code == 200
-    r = requests.get("http://127.0.0.1:8080/api/system", timeout=5)
+    r = requests.get(base("node1") + "/api/system", timeout=5)
     assert r.status_code == 401, r.status_code
     r = api("node1", "GET", "/api/system", headers={"Authorization": "Bearer nope.nope"})
     assert r.status_code == 403, r.status_code
@@ -457,20 +487,20 @@ def t_ws_permissions():
         ws.close()
     # bad origin is refused
     try:
-        ws_connect("ws://127.0.0.1:8080/api/servers/{}/ws".format(S1), additional_headers={"Origin": "http://evil.example"}, open_timeout=5).close()
+        ws_connect(base("node1", "ws") + "/api/servers/{}/ws".format(S1), additional_headers={"Origin": "http://evil.example"}, open_timeout=5).close()
         raise AssertionError("foreign origin accepted")
     except AssertionError:
         raise
     except Exception:  # noqa: BLE001
         pass
     # token for another server is refused
-    other = ws_connect("ws://127.0.0.1:8080/api/servers/{}/ws".format(S1), additional_headers={"Origin": PANEL}, open_timeout=5)
+    other = ws_connect(base("node1", "ws") + "/api/servers/{}/ws".format(S1), additional_headers={"Origin": PANEL}, open_timeout=5)
     other.send(json.dumps({"event": "auth", "args": [jwt("node1", {"user_uuid": "u", "server_uuid": str(uuidlib.uuid4()), "permissions": ["*"]})]}))
     msg = json.loads(other.recv(timeout=5))
     assert msg["event"] in ("jwt error", "daemon error"), msg
     other.close()
     # a token scoped to something else is refused
-    other = ws_connect("ws://127.0.0.1:8080/api/servers/{}/ws".format(S1), additional_headers={"Origin": PANEL}, open_timeout=5)
+    other = ws_connect(base("node1", "ws") + "/api/servers/{}/ws".format(S1), additional_headers={"Origin": PANEL}, open_timeout=5)
     other.send(json.dumps({"event": "auth", "args": [jwt("node1", {"user_uuid": "u", "server_uuid": S1, "permissions": ["*"], "scope": "file-download"})]}))
     msg = json.loads(other.recv(timeout=5))
     assert msg["event"] == "jwt error", msg
@@ -496,7 +526,7 @@ def t_deauthorize():
     finally:
         ws.close()
     # the token held before the revocation can no longer be used to reconnect
-    again = ws_connect("ws://127.0.0.1:8080/api/servers/{}/ws".format(S1), additional_headers={"Origin": PANEL}, open_timeout=5)
+    again = ws_connect(base("node1", "ws") + "/api/servers/{}/ws".format(S1), additional_headers={"Origin": PANEL}, open_timeout=5)
     again.send(json.dumps({"event": "auth", "args": [old_token]}))
     msg = json.loads(again.recv(timeout=5))
     assert msg["event"] == "jwt error", "revoked token accepted: {}".format(msg)
@@ -524,7 +554,7 @@ def t_ws_deny():
     finally:
         ws.close()
         bystander.close()
-    again = ws_connect("ws://127.0.0.1:8080/api/servers/{}/ws".format(S1), additional_headers={"Origin": PANEL}, open_timeout=5)
+    again = ws_connect(base("node1", "ws") + "/api/servers/{}/ws".format(S1), additional_headers={"Origin": PANEL}, open_timeout=5)
     again.send(json.dumps({"event": "auth", "args": [old_token]}))
     msg = json.loads(again.recv(timeout=5))
     assert msg["event"] == "jwt error", "denied token accepted: {}".format(msg)
@@ -617,29 +647,29 @@ def t_files_security():
 def t_upload_download():
     tok = jwt("node1", {"server_uuid": S1, "user_uuid": str(uuidlib.uuid4()), "unique_id": uuidlib.uuid4().hex})
     r = requests.post(
-        "http://127.0.0.1:8080/upload/file?token={}&directory=/uploads".format(tok),
+        base("node1") + "/upload/file?token={}&directory=/uploads".format(tok),
         files=[("files", ("up1.txt", b"uploaded 1")), ("files", ("up2.txt", b"uploaded 2"))],
         timeout=30,
     )
     assert r.status_code in (200, 204), (r.status_code, r.text)
     assert open(os.path.join(volume("node1", S1), "uploads/up2.txt")).read() == "uploaded 2"
     tok = jwt("node1", {"server_uuid": S1, "file_path": "/uploads/up1.txt", "unique_id": uuidlib.uuid4().hex})
-    r = requests.get("http://127.0.0.1:8080/download/file?token=" + tok, timeout=30)
+    r = requests.get(base("node1") + "/download/file?token=" + tok, timeout=30)
     assert r.status_code == 200 and r.content == b"uploaded 1", (r.status_code, r.content[:50])
     assert "up1.txt" in r.headers.get("Content-Disposition", "")
-    r = requests.get("http://127.0.0.1:8080/download/file?token=" + tok, timeout=30)
+    r = requests.get(base("node1") + "/download/file?token=" + tok, timeout=30)
     assert r.status_code in (401, 403), "token reuse allowed ({})".format(r.status_code)
     bad = jwt("node2", {"server_uuid": S1, "file_path": "/uploads/up1.txt", "unique_id": uuidlib.uuid4().hex})
-    assert requests.get("http://127.0.0.1:8080/download/file?token=" + bad, timeout=30).status_code in (401, 403)
+    assert requests.get(base("node1") + "/download/file?token=" + bad, timeout=30).status_code in (401, 403)
     expired = jwt("node1", {"server_uuid": S1, "file_path": "/uploads/up1.txt", "unique_id": uuidlib.uuid4().hex}, ttl=-60)
-    assert requests.get("http://127.0.0.1:8080/download/file?token=" + expired, timeout=30).status_code in (401, 403)
+    assert requests.get(base("node1") + "/download/file?token=" + expired, timeout=30).status_code in (401, 403)
     # a (legacy, unscoped) websocket token does not grant uploads
     wstok = jwt("node1", {"server_uuid": S1, "user_uuid": "u", "permissions": ["*"]})
-    r = requests.post("http://127.0.0.1:8080/upload/file?token={}&directory=/".format(wstok), files=[("files", ("x.txt", b"x"))], timeout=30)
+    r = requests.post(base("node1") + "/upload/file?token={}&directory=/".format(wstok), files=[("files", ("x.txt", b"x"))], timeout=30)
     assert r.status_code in (401, 403), "upload with a websocket token ({})".format(r.status_code)
     # a failed upload over an existing directory leaves it intact
     tok = jwt("node1", {"server_uuid": S1, "user_uuid": str(uuidlib.uuid4()), "unique_id": uuidlib.uuid4().hex})
-    r = requests.post("http://127.0.0.1:8080/upload/file?token={}&directory=/".format(tok), files=[("files", ("uploads", b"x"))], timeout=30)
+    r = requests.post(base("node1") + "/upload/file?token={}&directory=/".format(tok), files=[("files", ("uploads", b"x"))], timeout=30)
     assert r.status_code >= 400, r.status_code
     assert os.path.exists(os.path.join(volume("node1", S1), "uploads/up2.txt")), "existing directory removed by a failed upload"
 
@@ -665,7 +695,7 @@ def t_backups_local():
     body = done[0]["body"]
     assert body["successful"] and body["checksum_type"] == "sha1" and body["size"] > 0, body
     tok = jwt("node1", {"server_uuid": S1, "backup_uuid": b, "unique_id": uuidlib.uuid4().hex})
-    r = requests.get("http://127.0.0.1:8080/download/backup?token=" + tok, timeout=60)
+    r = requests.get(base("node1") + "/download/backup?token=" + tok, timeout=60)
     assert r.status_code == 200, r.status_code
     assert hashlib.sha1(r.content).hexdigest() == body["checksum"], "checksum mismatch"
     names = tarfile.open(fileobj=io.BytesIO(r.content)).getnames()
@@ -772,14 +802,13 @@ def t_tls():
     cli("node2", "config", "set", "api.ssl.enabled", "true")
     logf = open(os.path.join(WORK, "node2.out"), "ab")
     PROCS["node2"] = subprocess.Popen([BIN, "-c", config_path("node2")], stdout=logf, stderr=subprocess.STDOUT)
-    url = "https://127.0.0.1:8081/api/system"
+    url = base("node2", "https") + "/api/system"
     hdr = {"Authorization": "Bearer " + NODES["node2"]["token"]}
     wait_for(lambda: requests.get(url, headers=hdr, verify=d + "/cert.pem", timeout=5).status_code == 200, 30, what="https api")
     import ssl
-    import socket
 
     ctx = ssl.create_default_context(cafile=d + "/cert.pem")
-    with socket.create_connection(("127.0.0.1", 8081)) as sock:
+    with socket.create_connection(("127.0.0.1", NODES["node2"]["api"])) as sock:
         with ctx.wrap_socket(sock, server_hostname="127.0.0.1") as tls:
             assert tls.version() in ("TLSv1.2", "TLSv1.3"), tls.version()
 
@@ -787,10 +816,25 @@ def t_tls():
 def t_acme():
     """--auto-tls against Pebble, the ACME test server of Let's Encrypt (real HTTP-01 validation)."""
     host = "node2.photon.test"
+    entry = "127.0.0.1 {}  # photon e2e\n".format(host)
     with open("/etc/hosts") as f:
-        if host not in f.read():
-            with open("/etc/hosts", "a") as w:
-                w.write("\n127.0.0.1 {}\n".format(host))
+        hosts = f.read()
+    added = host not in hosts
+    if added:
+        with open("/etc/hosts", "a") as w:
+            w.write(("\n" if hosts and not hosts.endswith("\n") else "") + entry)
+    try:
+        acme_against_pebble(host)
+    finally:
+        # Leave the machine's /etc/hosts as it was.
+        if added:
+            with open("/etc/hosts") as f:
+                kept = [line for line in f if line != entry]
+            with open("/etc/hosts", "w") as f:
+                f.writelines(kept)
+
+
+def acme_against_pebble(host):
     subprocess.run(["docker", "rm", "-f", "photon-e2e-pebble"], capture_output=True)
     p = subprocess.run(["docker", "run", "-d", "--name", "photon-e2e-pebble", "--network", "host", "--add-host", host + ":127.0.0.1",
                         "-e", "PEBBLE_VA_NOSLEEP=1", "ghcr.io/letsencrypt/pebble:latest", "-config", "/test/config/pebble-config.json"],
@@ -809,7 +853,7 @@ def t_acme():
                                            "--acme-http-port", "5002"], stdout=logf, stderr=subprocess.STDOUT)
         root = os.path.join(WORK, "pebble-root.pem")
         hdr = {"Authorization": "Bearer " + NODES["node2"]["token"]}
-        url = "https://{}:8081/api/system".format(host)
+        url = "https://{}:{}/api/system".format(host, NODES["node2"]["api"])
 
         def ok():
             with open(root, "wb") as f:
@@ -830,10 +874,19 @@ def sftp(node, user, password, batch, port=None):
     bf = os.path.join(WORK, "sftp-batch")
     with open(bf, "w") as f:
         f.write(batch)
+    # OpenSSH (8.4 and later) takes the password from the SSH_ASKPASS program
+    # when SSH_ASKPASS_REQUIRE=force, so no sshpass is needed. The script reads
+    # it from the environment to keep it out of the process list.
+    askpass = os.path.join(WORK, "askpass.sh")
+    if not os.path.exists(askpass):
+        with open(askpass, "w") as f:
+            f.write('#!/bin/sh\nprintf "%s\\n" "$E2E_SFTP_PASSWORD"\n')
+        os.chmod(askpass, 0o700)
+    env = dict(os.environ, SSH_ASKPASS=askpass, SSH_ASKPASS_REQUIRE="force", E2E_SFTP_PASSWORD=password)
     return subprocess.run(
-        ["sshpass", "-p", password, "sftp", "-P", str(port), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-         "-o", "PubkeyAuthentication=no", "-o", "BatchMode=no", "-b", bf, "{}@127.0.0.1".format(user)],
-        capture_output=True, text=True, timeout=60,
+        ["sftp", "-P", str(port), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+         "-o", "PubkeyAuthentication=no", "-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1", "-b", bf, "{}@127.0.0.1".format(user)],
+        capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL,
     )
 
 
@@ -894,7 +947,7 @@ def t_transfer():
     mock("POST", "/_mock/servers/{}/node".format(S1), json={"node": "node2"})
     tok = jwt("node2", {"sub": S1, "scope": "transfer"})
     r = api("node1", "POST", "/api/servers/{}/transfer".format(S1), json={
-        "url": "http://127.0.0.1:8081/api/transfers", "token": "Bearer " + tok,
+        "url": base("node2") + "/api/transfers", "token": "Bearer " + tok,
         "server": {"uuid": S1, "start_on_completion": False},
     })
     assert r.status_code == 202, (r.status_code, r.text)
@@ -905,7 +958,7 @@ def t_transfer():
     wait_for(lambda: not os.path.exists(volume("node1", S1)), 30, what="source cleanup")
     # transfer token for another node is refused
     bad = jwt("node1", {"sub": S1, "scope": "transfer"})
-    r = requests.post("http://127.0.0.1:8081/api/transfers", headers={"Authorization": "Bearer " + bad}, files={"archive": ("a", b"x")}, timeout=10)
+    r = requests.post(base("node2") + "/api/transfers", headers={"Authorization": "Bearer " + bad}, files={"archive": ("a", b"x")}, timeout=10)
     assert r.status_code in (401, 403), r.status_code
 
 
@@ -942,6 +995,66 @@ def t_shutdown():
 
 
 # ---------------------------------------------------------------- main
+def pick_port(preferred, taken=()):
+    """Returns `preferred` when it can be bound on 127.0.0.1, otherwise a free
+    port chosen by the kernel."""
+    candidates = [preferred] + [0] * 20
+    for want in candidates:
+        with socket.socket() as s:
+            # Same option as the daemon's listeners, so a port left in
+            # TIME_WAIT by a previous run still counts as free.
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(("127.0.0.1", want))
+            except OSError:
+                continue
+            port = s.getsockname()[1]
+        if port not in taken:
+            return port
+    raise SystemExit("no free TCP port found on 127.0.0.1")
+
+
+def pick_ports():
+    """Moves the mock Panel and the nodes off ports used by other programs."""
+    global PANEL_PORT, PANEL
+    taken = set()
+
+    def pick(what, preferred):
+        port = pick_port(preferred, taken)
+        taken.add(port)
+        if port != preferred:
+            log("port {} is in use, {} listens on {} instead".format(preferred, what, port))
+        return port
+
+    PANEL_PORT = pick("the mock Panel", PANEL_PORT)
+    PANEL = "http://127.0.0.1:{}".format(PANEL_PORT)
+    for name, n in NODES.items():
+        n["api"] = pick(name + " API", n["api"])
+        n["sftp"] = pick(name + " SFTP", n["sftp"])
+
+
+def preflight():
+    """Lists everything missing on this machine at once, before touching anything."""
+    problems = []
+    if os.geteuid() != 0:
+        problems.append("run the suite as root (sudo): the daemon manages Docker containers and file ownership")
+    if not (os.path.isfile(BIN) and os.access(BIN, os.X_OK)):
+        problems.append("no executable daemon at {} (build it with `cargo build --release`)".format(BIN))
+    for cmd, package in (("docker", "docker.io"), ("openssl", "openssl"), ("sftp", "openssh-client")):
+        if shutil.which(cmd) is None:
+            problems.append("`{}` not found (Debian package: {})".format(cmd, package))
+    if shutil.which("docker"):
+        try:
+            p = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=30)
+            if p.returncode != 0:
+                err = (p.stderr.strip().splitlines() or ["no error message"])[-1]
+                problems.append("the Docker engine is not reachable: {}".format(err))
+        except subprocess.TimeoutExpired:
+            problems.append("the Docker engine does not answer")
+    if problems:
+        sys.exit("cannot run the end-to-end suite:\n" + "\n".join("  - " + p for p in problems))
+
+
 def main():
     global BIN
     ap = argparse.ArgumentParser()
@@ -950,17 +1063,19 @@ def main():
     ap.add_argument("--only", default="", help="comma separated list of test names")
     a = ap.parse_args()
     BIN = os.path.abspath(a.bin)
+    preflight()
+    pick_ports()
 
     subprocess.run("docker ps -aq --filter label=Service=Photon | xargs -r docker rm -f", shell=True, capture_output=True)
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK)
     panel = subprocess.Popen(
-        [sys.executable, "-I", os.path.join(HERE, "mock_panel.py"), "--port", "8090"]
+        [sys.executable, "-I", os.path.join(HERE, "mock_panel.py"), "--port", str(PANEL_PORT)]
         + [arg for n, v in NODES.items() for arg in ("--token", "{}={}.{}".format(n, v["token_id"], v["token"]))],
         stdout=open(os.path.join(WORK, "panel.out"), "w"), stderr=subprocess.STDOUT,
     )
     try:
-        wait_for(lambda: port_open(8090), 10, what="mock panel")
+        wait_for(lambda: port_open(PANEL_PORT), 10, what="mock panel")
         log("building test image")
         build_image()
         for n in NODES:
