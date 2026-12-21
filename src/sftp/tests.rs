@@ -200,6 +200,23 @@ async fn sftp_end_to_end() {
         assert_eq!(banner, format!("SSH-2.0-Photon_{}\r\n", crate::VERSION));
     }
 
+    // --- Post-quantum key exchange ----------------------------------------
+    // Hardened OpenSSH clients (Kicksecure's security-misc, for one) offer
+    // nothing but these hybrid methods.
+    for method in [
+        russh::kex::MLKEM768X25519_SHA256,
+        russh::kex::SNTRUP761X25519_SHA512,
+        russh::kex::SNTRUP761X25519_SHA512_OPENSSH,
+    ] {
+        let kex =
+            vec![method, russh::kex::EXTENSION_SUPPORT_AS_CLIENT, russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT];
+        let preferred = russh::Preferred { kex: kex.into(), ..russh::Preferred::DEFAULT };
+        let config = client::Config { preferred, ..Default::default() };
+        let client = TestClient { fingerprint: Arc::new(Mutex::new(None)) };
+        let handle = client::connect(Arc::new(config), addr, client).await;
+        assert!(handle.is_ok(), "{method:?} refused: {:?}", handle.err());
+    }
+
     // --- Password authentication -----------------------------------------
     assert!(login(addr, "alice.8d3c3a52", "wrong").await.is_none(), "wrong password must be rejected");
     let alice = login(addr, "alice.8d3c3a52", PASSWORD).await.expect("alice login");

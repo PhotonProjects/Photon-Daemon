@@ -80,8 +80,9 @@ lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "x
 ruzstd = "0.9"
 zip = { version = "9", default-features = false, features = ["deflate-flate2", "bzip2", "zstd-rs", "chrono"] }
 
-# SFTP
-russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "hash-sha1"] }
+# SFTP. kex-mlkem and kex-sntrup add the post-quantum hybrid key exchanges
+# that OpenSSH 10 prefers; hardened clients accept nothing else.
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "kex-sntrup", "key-ecdsa", "key-rsa", "hash-sha1"] }
 russh-sftp = "4"
 
 mimalloc = { version = "0.1", default-features = false, optional = true }
