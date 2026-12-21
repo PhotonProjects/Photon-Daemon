@@ -1,0 +1,1116 @@
+//! Sandboxed access to a server's data directory.
+//!
+//! SECURITY: every path handled here comes from an untrusted user (API, SFTP,
+//! archives...). A path must never resolve outside of the server root, even
+//! through symlinks created by the user inside the container. All operations
+//! therefore resolve paths relative to the root with the kernel's `openat2`
+//! (`RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`), with a careful userspace
+//! fallback for older kernels (see [`safe`]).
+//!
+//! "Server paths" are strings relative to the root. A leading `/` is allowed
+//! and refers to the root itself (what users see in the file manager).
+
+// The API is consumed by modules that are still being wired up; test builds
+// keep dead code detection enabled.
+
+pub mod archive;
+mod error;
+mod mime;
+mod safe;
+mod stat;
+mod walk;
+
+#[cfg(test)]
+mod tests;
+
+pub use error::FsError;
+pub use stat::FileStat;
+
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::{DirBuilderExt, FileExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags};
+use rustix::io::Errno;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+use safe::{Lookup, Owner, Root, create_new, join, open_regular, split_parent};
+use stat::{RawStat, stat_at, stat_fd};
+use walk::{Visitor, walk};
+
+pub type Result<T, E = FsError> = std::result::Result<T, E>;
+
+/// Buffer size used when streaming file contents.
+const IO_BUFFER_SIZE: usize = 128 * 1024;
+
+/// Maximum number of `name copy N.ext` candidates tried by [`Filesystem::copy`].
+const MAX_COPY_ATTEMPTS: usize = 1000;
+
+/// Options for [`Filesystem::open`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenOptions {
+    pub read: bool,
+    pub write: bool,
+    pub create: bool,
+    pub create_new: bool,
+    pub truncate: bool,
+    pub append: bool,
+    /// Mode applied when the file is created.
+    pub mode: Option<u32>,
+}
+
+/// Handle on a server data directory. Cloning is cheap: clones share the
+/// same state (quota, cached usage, denylist).
+#[derive(Clone)]
+pub struct Filesystem {
+    inner: Arc<Inner>,
+}
+
+/// Shared state; blocking operations are implemented on it so that they can
+/// run in `spawn_blocking` closures owning an `Arc<Inner>`.
+pub(crate) struct Inner {
+    root: PathBuf,
+    disk_limit: AtomicI64,
+    disk_used: AtomicI64,
+    /// Monotonic time (see [`monotonic_ns`]) of the last completed usage walk,
+    /// `0` when usage was never computed.
+    usage_checked: AtomicU64,
+    /// Held while a usage walk runs so that only one runs at a time.
+    usage_lock: Arc<tokio::sync::Mutex<()>>,
+    denylist: RwLock<Option<Arc<Gitignore>>>,
+    /// Forces the userspace resolver (used by tests to cover the fallback).
+    userspace_resolver: AtomicBool,
+}
+
+impl Filesystem {
+    /// Creates a filesystem rooted at `root` (absolute path of the server data
+    /// directory). `disk_limit` is in bytes, `0` means unlimited. `denylist`
+    /// contains gitignore-like patterns of files users may not modify.
+    pub fn new(root: PathBuf, disk_limit: i64, denylist: &[String]) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                root,
+                disk_limit: AtomicI64::new(disk_limit),
+                disk_used: AtomicI64::new(0),
+                usage_checked: AtomicU64::new(0),
+                usage_lock: Arc::new(tokio::sync::Mutex::new(())),
+                denylist: RwLock::new(build_denylist(denylist)),
+                userspace_resolver: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Absolute path of the root on the host.
+    pub fn root(&self) -> &Path {
+        &self.inner.root
+    }
+
+    /// Creates the root directory (owned by the configured uid/gid) if missing.
+    pub async fn ensure_root(&self) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        blocking(move || inner.ensure_root()).await
+    }
+
+    pub fn set_disk_limit(&self, bytes: i64) {
+        self.inner.disk_limit.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn disk_limit(&self) -> i64 {
+        self.inner.disk_limit.load(Ordering::Relaxed)
+    }
+
+    pub fn set_denylist(&self, patterns: &[String]) {
+        let list = build_denylist(patterns);
+        *self.inner.denylist.write().unwrap_or_else(|e| e.into_inner()) = list;
+    }
+
+    /// Returns true when the path matches the egg file denylist.
+    pub fn is_denied(&self, path: &str) -> bool {
+        clean(path).is_ok_and(|rel| self.inner.is_denied(&rel))
+    }
+
+    /// Last computed disk usage in bytes (never blocks).
+    pub fn cached_usage(&self) -> i64 {
+        self.inner.disk_used.load(Ordering::Relaxed)
+    }
+
+    /// Disk usage in bytes. Recomputed (in a blocking thread, at most one walk
+    /// at a time) when the cached value is older than
+    /// `system.disk_check_interval`, unless `allow_stale` is set and a value
+    /// is already known.
+    pub async fn disk_usage(&self, allow_stale: bool) -> Result<i64> {
+        let interval = Duration::from_secs(crate::config::get().system.disk_check_interval);
+        if let Some(used) = self.inner.fresh_usage(allow_stale, interval) {
+            return Ok(used);
+        }
+        let waiting_since = monotonic_ns();
+        let guard = Arc::clone(&self.inner.usage_lock).lock_owned().await;
+        // A walk may have completed while we were waiting for the lock.
+        if self.inner.usage_checked.load(Ordering::Acquire) >= waiting_since {
+            return Ok(self.cached_usage());
+        }
+        let inner = Arc::clone(&self.inner);
+        // The guard moves into the blocking task: even if this future is
+        // cancelled, no second walk can start before this one completes.
+        blocking(move || {
+            let _guard = guard;
+            let used = inner.compute_usage()?;
+            inner.disk_used.store(used, Ordering::Relaxed);
+            inner.usage_checked.store(monotonic_ns(), Ordering::Release);
+            Ok(used)
+        })
+        .await
+    }
+
+    /// Returns `Err(FsError::DiskSpace)` when the server exceeds its quota.
+    pub async fn has_space_available(&self, allow_stale: bool) -> Result<()> {
+        let limit = self.disk_limit();
+        if limit <= 0 {
+            return Ok(());
+        }
+        if self.disk_usage(allow_stale).await? >= limit { Err(FsError::DiskSpace) } else { Ok(()) }
+    }
+
+    /// Returns `Err(FsError::DiskSpace)` when `extra` bytes would not fit.
+    pub fn has_space_for(&self, extra: i64) -> Result<()> {
+        self.inner.has_space_for(extra)
+    }
+
+    /// Adjusts the cached usage after a write/delete performed by the daemon.
+    pub fn add_usage(&self, delta: i64) {
+        self.inner.add_usage(delta);
+    }
+
+    /// Normalises a server path (`/a/../b` -> `b`). Errors when it would
+    /// escape the root lexically.
+    pub fn clean_path(&self, path: &str) -> Result<String> {
+        clean(path)
+    }
+
+    pub async fn stat(&self, path: &str) -> Result<FileStat> {
+        let rel = clean(path)?;
+        let inner = Arc::clone(&self.inner);
+        blocking(move || inner.stat(&rel)).await
+    }
+
+    /// Lists a directory: directories first, then files, both sorted by name.
+    pub async fn list_directory(&self, path: &str) -> Result<Vec<FileStat>> {
+        let rel = clean(path)?;
+        let inner = Arc::clone(&self.inner);
+        blocking(move || inner.list(&rel)).await
+    }
+
+    /// Opens a regular file for reading.
+    pub async fn open_read(&self, path: &str) -> Result<(tokio::fs::File, FileStat)> {
+        let rel = clean(path)?;
+        let inner = Arc::clone(&self.inner);
+        let (file, stat) = blocking(move || inner.open_read(&rel)).await?;
+        Ok((tokio::fs::File::from_std(file), stat))
+    }
+
+    /// Writes (create or truncate) a file from a stream, creating parent
+    /// directories, enforcing the disk quota while writing and the denylist,
+    /// and fixing ownership. Returns the number of bytes written.
+    pub async fn write_file<R: AsyncRead + Unpin + Send>(&self, path: &str, reader: R) -> Result<u64> {
+        self.write_file_impl(path, reader, true).await
+    }
+
+    /// Same as [`Filesystem::write_file`] (sandboxed, quota enforced,
+    /// ownership fixed) but ignores the egg denylist. Reserved to the daemon
+    /// itself (e.g. rewriting egg configuration files before boot).
+    pub async fn write_file_trusted<R: AsyncRead + Unpin + Send>(&self, path: &str, reader: R) -> Result<u64> {
+        self.write_file_impl(path, reader, false).await
+    }
+
+    async fn write_file_impl<R: AsyncRead + Unpin + Send>(
+        &self,
+        path: &str,
+        mut reader: R,
+        check_denylist: bool,
+    ) -> Result<u64> {
+        let rel = clean(path)?;
+        if rel.is_empty() {
+            return Err(FsError::IsDirectory);
+        }
+        if check_denylist && self.inner.is_denied(&rel) {
+            return Err(FsError::Denylisted);
+        }
+        if self.disk_limit() > 0 {
+            // Make sure the quota checks below work on a known usage.
+            self.disk_usage(true).await?;
+        }
+        let inner = Arc::clone(&self.inner);
+        let target = rel.clone();
+        let (file, created) = blocking(move || inner.open_for_write(&target)).await?;
+        let mut file = tokio::fs::File::from_std(file);
+        let mut buf = vec![0u8; IO_BUFFER_SIZE];
+        let mut written = 0u64;
+        let res: Result<()> = async {
+            loop {
+                let n = reader.read(&mut buf).await.map_err(FsError::from_io)?;
+                if n == 0 {
+                    break;
+                }
+                let len = to_i64(n as u64);
+                self.inner.has_space_for(len)?;
+                file.write_all(&buf[..n]).await.map_err(FsError::from_io)?;
+                self.inner.add_usage(len);
+                written += n as u64;
+            }
+            file.flush().await.map_err(FsError::from_io)
+        }
+        .await;
+        if let Err(err) = res {
+            // Waits for in-flight writes before cleaning up.
+            let file = file.into_std().await;
+            let inner = Arc::clone(&self.inner);
+            let cleanup = blocking(move || {
+                inner.abort_write(&rel, &file, created);
+                Ok(())
+            });
+            let _ = cleanup.await;
+            self.inner.add_usage(-to_i64(written));
+            return Err(err);
+        }
+        Ok(written)
+    }
+
+    /// Creates directory `name` inside `parent` (recursively).
+    pub async fn create_directory(&self, name: &str, parent: &str) -> Result<()> {
+        let rel = clean(&format!("{parent}/{name}"))?;
+        if rel.is_empty() {
+            return Ok(());
+        }
+        if self.inner.is_denied(&rel) {
+            return Err(FsError::Denylisted);
+        }
+        let inner = Arc::clone(&self.inner);
+        blocking(move || inner.create_directory(&rel)).await
+    }
+
+    /// Renames/moves a file or directory. Parent directories of `to` are
+    /// created. Fails with `FsError::Exists` if `to` already exists.
+    pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
+        let from = clean(from)?;
+        let to = clean(to)?;
+        if from.is_empty() || to.is_empty() {
+            return Err(FsError::BadRequest("cannot rename the server root".into()));
+        }
+        if self.inner.is_denied(&from) || self.inner.is_denied(&to) {
+            return Err(FsError::Denylisted);
+        }
+        let inner = Arc::clone(&self.inner);
+        blocking(move || inner.rename(&from, &to)).await
+    }
+
+    /// Copies a file next to itself (`name copy.ext`, `name copy 2.ext`...).
+    pub async fn copy(&self, path: &str) -> Result<()> {
+        let rel = clean(path)?;
+        if rel.is_empty() {
+            return Err(FsError::IsDirectory);
+        }
+        if self.disk_limit() > 0 {
+            self.disk_usage(true).await?;
+        }
+        let inner = Arc::clone(&self.inner);
+        blocking(move || inner.copy(&rel)).await
+    }
+
+    /// Deletes a file or a directory recursively. Refuses to delete the root.
+    pub async fn delete(&self, path: &str) -> Result<()> {
+        let rel = clean(path)?;
+        if rel.is_empty() {
+            return Err(FsError::BadRequest("cannot delete the server root".into()));
+        }
+        if self.inner.is_denied(&rel) {
+            return Err(FsError::Denylisted);
+        }
+        let inner = Arc::clone(&self.inner);
+        blocking(move || inner.delete(&rel)).await
+    }
+
+    /// Changes the permission bits of a file or directory.
+    pub async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
+        let rel = clean(path)?;
+        if self.inner.is_denied(&rel) {
+            return Err(FsError::Denylisted);
+        }
+        let inner = Arc::clone(&self.inner);
+        blocking(move || inner.chmod(&rel, mode)).await
+    }
+
+    /// Recursively changes ownership to the configured uid/gid.
+    pub async fn chown_recursive(&self, path: &str) -> Result<()> {
+        let rel = clean(path)?;
+        let inner = Arc::clone(&self.inner);
+        blocking(move || inner.chown_recursive(&rel)).await
+    }
+
+    /// Removes everything inside the root, keeping the root itself.
+    pub async fn truncate_root(&self) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        blocking(move || inner.truncate_root()).await
+    }
+
+    /// Creates `archive-<date>.tar.gz` in `dir` containing `files` (relative
+    /// to `dir`) and returns its stat.
+    pub async fn compress(&self, dir: &str, files: &[String]) -> Result<FileStat> {
+        let dir = clean(dir)?;
+        self.has_space_available(true).await?;
+        let inner = Arc::clone(&self.inner);
+        let files = files.to_vec();
+        blocking(move || archive::compress(&inner, &dir, &files)).await
+    }
+
+    /// Extracts the archive `file` (zip, tar, tar.gz, tar.bz2, tar.xz,
+    /// tar.zst, gz, ...) located in `dir` into `dir`.
+    pub async fn decompress(&self, dir: &str, file: &str) -> Result<()> {
+        let dir = clean(dir)?;
+        let file = clean(&format!("{dir}/{file}"))?;
+        if file.is_empty() {
+            return Err(FsError::IsDirectory);
+        }
+        self.has_space_available(true).await?;
+        let inner = Arc::clone(&self.inner);
+        blocking(move || archive::decompress(&inner, &dir, &file)).await
+    }
+
+    /// Low level, synchronous, sandboxed open used by SFTP and archives.
+    /// Symlinks are followed only while they resolve inside the root.
+    ///
+    /// Opening for writing honours the denylist; truncating an existing file
+    /// updates the cached usage (callers account for the bytes they write).
+    pub fn open(&self, path: &str, opts: OpenOptions) -> Result<std::fs::File> {
+        self.inner.open_file(&clean(path)?, opts)
+    }
+
+    /// Raw metadata of a path (synchronous). `follow = false` behaves like
+    /// `lstat` (the final symlink itself is described).
+    pub fn metadata(&self, path: &str, follow: bool) -> Result<std::fs::Metadata> {
+        self.inner.metadata(&clean(path)?, follow)
+    }
+
+    /// Raw directory listing (synchronous): entry names with their `lstat`
+    /// metadata, `.` and `..` excluded, unsorted.
+    pub fn read_dir_raw(&self, path: &str) -> Result<Vec<(String, std::fs::Metadata)>> {
+        self.inner.read_dir_raw(&clean(path)?)
+    }
+
+    /// Target of a symlink, as stored (synchronous).
+    pub fn read_link(&self, path: &str) -> Result<String> {
+        self.inner.read_link(&clean(path)?)
+    }
+
+    /// Creates a symlink at `link` pointing to `target` (synchronous). The
+    /// target, interpreted as a server path, must stay inside the root; it is
+    /// stored as a relative link.
+    pub fn symlink(&self, target: &str, link: &str) -> Result<()> {
+        let link = clean(link)?;
+        if link.is_empty() {
+            return Err(FsError::Exists);
+        }
+        if self.inner.is_denied(&link) {
+            return Err(FsError::Denylisted);
+        }
+        self.inner.symlink(target, &link)
+    }
+
+    /// Forces the userspace path resolver instead of `openat2`.
+    #[cfg(test)]
+    pub(crate) fn force_userspace_resolver(&self) {
+        self.inner.userspace_resolver.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Inner {
+    fn open_root(&self) -> Result<Root> {
+        Root::open(&self.root, self.userspace_resolver.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn has_space_for(&self, extra: i64) -> Result<()> {
+        let limit = self.disk_limit.load(Ordering::Relaxed);
+        if limit <= 0 {
+            return Ok(());
+        }
+        let used = self.disk_used.load(Ordering::Relaxed);
+        if used.saturating_add(extra) > limit { Err(FsError::DiskSpace) } else { Ok(()) }
+    }
+
+    pub(crate) fn add_usage(&self, delta: i64) {
+        let mut current = self.disk_used.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(delta).max(0);
+            match self.disk_used.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn fresh_usage(&self, allow_stale: bool, interval: Duration) -> Option<i64> {
+        let checked = self.usage_checked.load(Ordering::Acquire);
+        if checked == 0 {
+            return None;
+        }
+        let age = monotonic_ns().saturating_sub(checked);
+        let interval = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
+        (allow_stale || age < interval).then(|| self.disk_used.load(Ordering::Relaxed))
+    }
+
+    /// Denylist check on a clean relative path (the path itself or any of
+    /// its parents).
+    pub(crate) fn is_denied(&self, rel: &str) -> bool {
+        if rel.is_empty() {
+            return false;
+        }
+        let guard = self.denylist.read().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = guard.as_ref() else { return false };
+        let path = Path::new(rel);
+        let matched = list.matched_path_or_any_parents(path, false);
+        if matched.is_ignore() {
+            return true;
+        }
+        // The type of the path is unknown here: also honour directory-only
+        // patterns (`config/`), unless the path is explicitly whitelisted.
+        !matched.is_whitelist() && list.matched(path, true).is_ignore()
+    }
+
+    fn ensure_root(&self) -> Result<()> {
+        // The root path itself is trusted (host configuration): an
+        // administrator may have made it a symlink.
+        match std::fs::metadata(&self.root) {
+            Ok(meta) if meta.is_dir() => return Ok(()),
+            Ok(_) => return Err(FsError::NotDirectory),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(FsError::from_io(err)),
+        }
+        if let Some(parent) = self.root.parent() {
+            std::fs::create_dir_all(parent).map_err(FsError::from_io)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(&self.root) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(FsError::from_io(err)),
+        }
+        let fd = rfs::open(
+            &self.root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        rfs::fchmod(&fd, Mode::from_raw_mode(0o700))?;
+        Owner::from_config().apply_fd(fd.as_fd());
+        Ok(())
+    }
+
+    fn compute_usage(&self) -> Result<i64> {
+        let root = match self.open_root() {
+            Ok(root) => root,
+            Err(FsError::NotFound) => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        let mut counter = UsageCounter { total: 0 };
+        walk(root.open_dir("")?, &mut Vec::new(), &mut counter)?;
+        Ok(to_i64(counter.total))
+    }
+
+    fn stat(&self, rel: &str) -> Result<FileStat> {
+        let root = self.open_root()?;
+        if rel.is_empty() {
+            let st = stat_fd(root.fd())?;
+            return Ok(FileStat::build("/".to_owned(), &st, None, mime::DIRECTORY.to_owned()));
+        }
+        let (dir, name) = root.parent(rel)?;
+        let st = stat_at(dir.as_fd(), name, false)?;
+        let cname = cstring(name)?;
+        Ok(describe(&root, dir.as_fd(), &cname, name.to_owned(), rel, &st))
+    }
+
+    fn list(&self, rel: &str) -> Result<Vec<FileStat>> {
+        let root = self.open_root()?;
+        let mut dir = Dir::new(root.open_dir(rel)?)?;
+        let mut out = Vec::new();
+        let mut path = String::with_capacity(rel.len() + 64);
+        while let Some(entry) = dir.read() {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let dirfd = dir.fd()?;
+            let st = match stat_at(dirfd, name, false) {
+                Ok(st) => st,
+                Err(Errno::NOENT) => continue,
+                Err(err) => return Err(err.into()),
+            };
+            let display = name.to_string_lossy().into_owned();
+            path.clear();
+            path.push_str(rel);
+            if !rel.is_empty() {
+                path.push('/');
+            }
+            path.push_str(&display);
+            out.push(describe(&root, dirfd, name, display, &path, &st));
+        }
+        out.sort_unstable_by(|a, b| b.directory.cmp(&a.directory).then_with(|| a.name.cmp(&b.name)));
+        Ok(out)
+    }
+
+    fn open_read(&self, rel: &str) -> Result<(File, FileStat)> {
+        if rel.is_empty() {
+            return Err(FsError::IsDirectory);
+        }
+        let root = self.open_root()?;
+        let (fd, _) = open_regular(Lookup::Follow(&root, rel), OFlags::RDONLY)?;
+        let st = stat_fd(fd.as_fd())?;
+        let file = File::from(fd);
+        let name = split_parent(rel).1.to_owned();
+        let mime = if st.size == 0 { mime::EMPTY.to_owned() } else { sniff_file(&file, &name) };
+        let stat = FileStat::build(name, &st, None, mime);
+        Ok((file, stat))
+    }
+
+    /// Opens (truncating) or creates the file written by `write_file`.
+    /// Returns the file and whether it was created.
+    fn open_for_write(&self, rel: &str) -> Result<(File, bool)> {
+        let root = self.open_root()?;
+        let owner = Owner::from_config();
+        let (parent, name) = split_parent(rel);
+        let dir = root.mkdir_all(parent, owner)?;
+        for _ in 0..3 {
+            match open_regular(Lookup::Follow(&root, rel), OFlags::WRONLY) {
+                Ok((fd, st)) => {
+                    rfs::ftruncate(&fd, 0)?;
+                    self.add_usage(-to_i64(stat_size(&st)));
+                    owner.apply_fd(fd.as_fd());
+                    return Ok((File::from(fd), false));
+                }
+                Err(FsError::NotFound) => match create_new(dir.as_fd(), name, OFlags::WRONLY, 0o644) {
+                    Ok(fd) => {
+                        rfs::fchmod(&fd, Mode::from_raw_mode(0o644))?;
+                        owner.apply_fd(fd.as_fd());
+                        return Ok((File::from(fd), true));
+                    }
+                    // Created concurrently (retry) or dangling symlink.
+                    Err(FsError::Exists) => continue,
+                    Err(err) => return Err(err),
+                },
+                Err(err) => return Err(err),
+            }
+        }
+        Err(FsError::NotFound)
+    }
+
+    /// Cleanup after a failed `write_file`: removes a file we created,
+    /// empties a file we truncated.
+    fn abort_write(&self, rel: &str, file: &File, created: bool) {
+        if !created {
+            let _ = file.set_len(0);
+            return;
+        }
+        let Ok(root) = self.open_root() else { return };
+        let Ok((dir, name)) = root.parent(rel) else { return };
+        if let (Ok(ours), Ok(entry)) = (stat_fd(file.as_fd()), stat_at(dir.as_fd(), name, false))
+            && ours.dev == entry.dev
+            && ours.ino == entry.ino
+        {
+            let _ = rfs::unlinkat(&dir, name, AtFlags::empty());
+        }
+    }
+
+    fn create_directory(&self, rel: &str) -> Result<()> {
+        let root = self.open_root()?;
+        root.mkdir_all(rel, Owner::from_config()).map(drop)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        let root = self.open_root()?;
+        let (from_dir, from_name) = root.parent(from)?;
+        stat_at(from_dir.as_fd(), from_name, false)?;
+        if from == to {
+            return Ok(());
+        }
+        if to.strip_prefix(from).is_some_and(|rest| rest.starts_with('/')) {
+            return Err(FsError::BadRequest("cannot move a directory inside itself".into()));
+        }
+        let (to_parent, to_name) = split_parent(to);
+        let to_dir = root.mkdir_all(to_parent, Owner::from_config())?;
+        match rfs::renameat_with(&from_dir, from_name, &to_dir, to_name, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(()),
+            // Filesystems without RENAME_NOREPLACE support.
+            Err(Errno::INVAL | Errno::NOSYS) => {
+                if stat_at(to_dir.as_fd(), to_name, false).is_ok() {
+                    return Err(FsError::Exists);
+                }
+                Ok(rfs::renameat(&from_dir, from_name, &to_dir, to_name)?)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn copy(&self, rel: &str) -> Result<()> {
+        let root = self.open_root()?;
+        let (dir, name) = root.parent(rel)?;
+        let (src_fd, st) = open_regular(Lookup::Follow(&root, rel), OFlags::RDONLY)?;
+        let size = stat_size(&st);
+        self.has_space_for(to_i64(size))?;
+        let parent = split_parent(rel).0;
+        let mut created = None;
+        for attempt in 0..MAX_COPY_ATTEMPTS {
+            let candidate = copy_name(name, attempt);
+            if self.is_denied(&join(parent, &candidate)) {
+                return Err(FsError::Denylisted);
+            }
+            match create_new(dir.as_fd(), &candidate, OFlags::WRONLY, 0o644) {
+                Ok(fd) => {
+                    created = Some((candidate, fd));
+                    break;
+                }
+                Err(FsError::Exists) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let Some((dst_name, dst_fd)) = created else {
+            return Err(FsError::BadRequest("too many copies of this file already exist".into()));
+        };
+        let mut src = File::from(src_fd);
+        let mut dst = File::from(dst_fd);
+        // Uses copy_file_range (reflinks on supporting filesystems).
+        match io::copy(&mut src, &mut dst) {
+            Ok(copied) => {
+                self.add_usage(to_i64(copied));
+                rfs::fchmod(&dst, Mode::from_raw_mode(st.st_mode & 0o777))?;
+                Owner::from_config().apply_fd(dst.as_fd());
+                Ok(())
+            }
+            Err(err) => {
+                let _ = rfs::unlinkat(&dir, dst_name.as_str(), AtFlags::empty());
+                Err(FsError::from_io(err))
+            }
+        }
+    }
+
+    fn delete(&self, rel: &str) -> Result<()> {
+        let root = self.open_root()?;
+        let (dir, name) = root.parent(rel)?;
+        let st = stat_at(dir.as_fd(), name, false)?;
+        let freed = match st.kind() {
+            FileType::Directory => remove_tree(dir.as_fd(), name)?,
+            kind => {
+                rfs::unlinkat(&dir, name, AtFlags::empty())?;
+                if matches!(kind, FileType::RegularFile | FileType::Symlink) { st.size } else { 0 }
+            }
+        };
+        self.add_usage(-to_i64(freed));
+        Ok(())
+    }
+
+    fn chmod(&self, rel: &str, mode: u32) -> Result<()> {
+        let root = self.open_root()?;
+        let handle = if rel.is_empty() {
+            root.resolve("", OFlags::PATH | OFlags::DIRECTORY, Mode::empty())?
+        } else {
+            let (dir, name) = root.parent(rel)?;
+            rfs::openat(&dir, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?
+        };
+        let st = rfs::fstat(&handle)?;
+        if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
+            // Symlink permissions are meaningless on Linux; never follow it.
+            return Ok(());
+        }
+        safe::chmod_handle(handle.as_fd(), &st, Mode::from_raw_mode(mode & 0o7777))
+    }
+
+    fn chown_recursive(&self, rel: &str) -> Result<()> {
+        let root = self.open_root()?;
+        let owner = Owner::from_config();
+        let start = if rel.is_empty() {
+            let fd = root.open_dir("")?;
+            owner.apply_fd(fd.as_fd());
+            fd
+        } else {
+            let (dir, name) = root.parent(rel)?;
+            owner.apply_entry(dir.as_fd(), &cstring(name)?)?;
+            match rfs::openat(
+                &dir,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                // A file or a symlink: nothing below it.
+                Err(Errno::NOTDIR | Errno::LOOP) => return Ok(()),
+                Err(err) => return Err(err.into()),
+            }
+        };
+        walk(start, &mut Vec::new(), &mut Chowner { owner })
+    }
+
+    fn truncate_root(&self) -> Result<()> {
+        let root = match self.open_root() {
+            Ok(root) => root,
+            Err(FsError::NotFound) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        walk(root.open_dir("")?, &mut Vec::new(), &mut Remover { freed: 0 })?;
+        self.disk_used.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn open_file(&self, rel: &str, opts: OpenOptions) -> Result<File> {
+        if rel.is_empty() {
+            return Err(FsError::IsDirectory);
+        }
+        let write = opts.write || opts.append;
+        if (write || opts.create || opts.create_new || opts.truncate) && self.is_denied(rel) {
+            return Err(FsError::Denylisted);
+        }
+        let mut access = match (opts.read, write) {
+            (true, true) => OFlags::RDWR,
+            (false, true) => OFlags::WRONLY,
+            _ => OFlags::RDONLY,
+        };
+        if opts.append {
+            access |= OFlags::APPEND;
+        }
+        let create = write && (opts.create || opts.create_new);
+        let mode = opts.mode.unwrap_or(0o644) & 0o777;
+        let root = self.open_root()?;
+        let (dir, name) = root.parent(rel)?;
+        let owner = Owner::from_config();
+        let created = |fd: rustix::fd::OwnedFd| -> Result<File> {
+            if opts.mode.is_some() {
+                rfs::fchmod(&fd, Mode::from_raw_mode(mode))?;
+            }
+            owner.apply_fd(fd.as_fd());
+            Ok(File::from(fd))
+        };
+        if create && opts.create_new {
+            return created(create_new(dir.as_fd(), name, access, mode)?);
+        }
+        for _ in 0..3 {
+            match open_regular(Lookup::Follow(&root, rel), access) {
+                Ok((fd, st)) => {
+                    if opts.truncate && write && st.st_size > 0 {
+                        rfs::ftruncate(&fd, 0)?;
+                        self.add_usage(-to_i64(stat_size(&st)));
+                    }
+                    return Ok(File::from(fd));
+                }
+                Err(FsError::NotFound) if create => match create_new(dir.as_fd(), name, access, mode) {
+                    Ok(fd) => return created(fd),
+                    Err(FsError::Exists) => continue,
+                    Err(err) => return Err(err),
+                },
+                Err(err) => return Err(err),
+            }
+        }
+        Err(FsError::NotFound)
+    }
+
+    fn metadata(&self, rel: &str, follow: bool) -> Result<std::fs::Metadata> {
+        let root = self.open_root()?;
+        let handle = if rel.is_empty() || follow {
+            root.resolve(rel, OFlags::PATH, Mode::empty())?
+        } else {
+            let (dir, name) = root.parent(rel)?;
+            rfs::openat(&dir, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?
+        };
+        File::from(handle).metadata().map_err(FsError::from_io)
+    }
+
+    fn read_dir_raw(&self, rel: &str) -> Result<Vec<(String, std::fs::Metadata)>> {
+        let root = self.open_root()?;
+        let mut dir = Dir::new(root.open_dir(rel)?)?;
+        let mut out = Vec::new();
+        while let Some(entry) = dir.read() {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let handle =
+                match rfs::openat(dir.fd()?, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+                    Ok(fd) => fd,
+                    Err(Errno::NOENT) => continue,
+                    Err(err) => return Err(err.into()),
+                };
+            let meta = File::from(handle).metadata().map_err(FsError::from_io)?;
+            out.push((name.to_string_lossy().into_owned(), meta));
+        }
+        Ok(out)
+    }
+
+    fn read_link(&self, rel: &str) -> Result<String> {
+        if rel.is_empty() {
+            return Err(FsError::BadRequest("not a symbolic link".into()));
+        }
+        let root = self.open_root()?;
+        let (dir, name) = root.parent(rel)?;
+        match rfs::readlinkat(&dir, name, Vec::new()) {
+            Ok(target) => Ok(target.to_string_lossy().into_owned()),
+            Err(Errno::INVAL) => Err(FsError::BadRequest("not a symbolic link".into())),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn symlink(&self, target: &str, link: &str) -> Result<()> {
+        let (link_dir, link_name) = split_parent(link);
+        let absolute = if target.starts_with('/') { clean(target)? } else { clean(&format!("{link_dir}/{target}"))? };
+        let relative = relative_path(link_dir, &absolute);
+        let root = self.open_root()?;
+        let (dir, _) = root.parent(link)?;
+        rfs::symlinkat(relative.as_str(), &dir, link_name)?;
+        Owner::from_config().apply_entry(dir.as_fd(), &cstring(link_name)?)?;
+        Ok(())
+    }
+}
+
+/// Builds the [`FileStat`] of a directory entry. `rel` is the server path of
+/// the entry (used to resolve symlink targets inside the root).
+fn describe(root: &Root, dir: BorrowedFd<'_>, name: &CStr, display: String, rel: &str, st: &RawStat) -> FileStat {
+    let kind = st.kind();
+    let (target, mime) = match kind {
+        FileType::Symlink => {
+            let target = root.resolve(rel, OFlags::PATH, Mode::empty()).ok().and_then(|fd| stat_fd(fd.as_fd()).ok());
+            (target.map(|t| t.kind()), mime::SYMLINK.to_owned())
+        }
+        FileType::RegularFile if st.size == 0 => (None, mime::EMPTY.to_owned()),
+        FileType::RegularFile => {
+            let mime = match open_regular(Lookup::Entry(dir, name), OFlags::RDONLY) {
+                Ok((fd, _)) => sniff_file(&File::from(fd), &display),
+                Err(_) => mime::BINARY.to_owned(),
+            };
+            (None, mime)
+        }
+        other => (None, mime::special(other).to_owned()),
+    };
+    FileStat::build(display, st, target, mime)
+}
+
+/// MIME type of an open file from its first bytes (read with `pread`, the
+/// file offset is left untouched).
+fn sniff_file(file: &File, name: &str) -> String {
+    let mut buf = [0u8; mime::SAMPLE_SIZE];
+    let mut len = 0;
+    while len < buf.len() {
+        match file.read_at(&mut buf[len..], len as u64) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    mime::detect(name, &buf[..len])
+}
+
+/// Removes the directory `name` inside `parent` and everything below it,
+/// never following symlinks. Returns the number of bytes freed.
+fn remove_tree(parent: BorrowedFd<'_>, name: &str) -> Result<u64> {
+    let mut remover = Remover { freed: 0 };
+    let mut attempts = 0;
+    loop {
+        match rfs::openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => walk(fd, &mut Vec::new(), &mut remover)?,
+            Err(Errno::NOENT) => return Ok(remover.freed),
+            Err(err) => return Err(err.into()),
+        }
+        match rfs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => return Ok(remover.freed),
+            // Files were created while deleting (running server): retry.
+            Err(Errno::NOTEMPTY) if attempts < 3 => attempts += 1,
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+/// `rm -rf` visitor.
+struct Remover {
+    freed: u64,
+}
+
+impl Visitor for Remover {
+    fn visit(&mut self, dir: BorrowedFd<'_>, name: &CStr, kind: FileType, _rel: &[u8]) -> Result<bool> {
+        if kind == FileType::Directory {
+            return Ok(true);
+        }
+        if matches!(kind, FileType::RegularFile | FileType::Symlink)
+            && let Ok(st) = rfs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+        {
+            self.freed += u64::try_from(st.st_size).unwrap_or(0);
+        }
+        match rfs::unlinkat(dir, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn leave(&mut self, parent: BorrowedFd<'_>, name: &CStr, _rel: &[u8]) -> Result<()> {
+        match rfs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+/// Sums the size of regular files and symlinks.
+struct UsageCounter {
+    total: u64,
+}
+
+impl Visitor for UsageCounter {
+    fn visit(&mut self, dir: BorrowedFd<'_>, name: &CStr, kind: FileType, _rel: &[u8]) -> Result<bool> {
+        match kind {
+            FileType::Directory => Ok(true),
+            FileType::RegularFile | FileType::Symlink => {
+                match rfs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st)
+                        if matches!(FileType::from_raw_mode(st.st_mode), FileType::RegularFile | FileType::Symlink) =>
+                    {
+                        self.total += u64::try_from(st.st_size).unwrap_or(0);
+                    }
+                    Ok(_) | Err(Errno::NOENT) => {}
+                    Err(err) => return Err(err.into()),
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+/// `chown -R` visitor (never follows symlinks).
+struct Chowner {
+    owner: Owner,
+}
+
+impl Visitor for Chowner {
+    fn visit(&mut self, dir: BorrowedFd<'_>, name: &CStr, kind: FileType, _rel: &[u8]) -> Result<bool> {
+        match self.owner.apply_entry(dir, name) {
+            Ok(()) | Err(Errno::NOENT) => Ok(kind == FileType::Directory),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+/// Runs a blocking closure on the blocking thread pool.
+async fn blocking<T, F>(f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(res) => res,
+        Err(err) => Err(FsError::Io(io::Error::other(format!("filesystem task failed: {err}")))),
+    }
+}
+
+/// Lexical normalisation of a server path: leading `/`, `.` and empty
+/// components are dropped and `..` is resolved. Fails when `..` would climb
+/// above the root or when the path contains a NUL byte.
+pub(crate) fn clean(path: &str) -> Result<String> {
+    if path.contains('\0') {
+        return Err(FsError::BadRequest("path contains a NUL byte".into()));
+    }
+    let mut out = String::with_capacity(path.len());
+    let mut starts: Vec<usize> = Vec::new();
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => match starts.pop() {
+                Some(start) => out.truncate(start),
+                None => return Err(FsError::PathResolution),
+            },
+            comp => {
+                starts.push(out.len());
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(comp);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn build_denylist(patterns: &[String]) -> Option<Arc<Gitignore>> {
+    if patterns.iter().all(|p| p.trim().is_empty()) {
+        return None;
+    }
+    let mut builder = GitignoreBuilder::new(".");
+    for line in patterns.iter().flat_map(|p| p.lines()) {
+        if let Err(err) = builder.add_line(None, line) {
+            tracing::warn!(pattern = line, error = %err, "ignoring invalid denylist pattern");
+        }
+    }
+    match builder.build() {
+        Ok(list) => Some(Arc::new(list)),
+        Err(err) => {
+            tracing::warn!(error = %err, "unable to build the file denylist");
+            None
+        }
+    }
+}
+
+/// Name of the n-th copy of `name`: `name copy.ext`, `name copy 1.ext`...
+/// Compound `.tar.*` extensions are kept intact.
+fn copy_name(name: &str, attempt: usize) -> String {
+    let (stem, ext) = split_extension(name);
+    if attempt == 0 { format!("{stem} copy{ext}") } else { format!("{stem} copy {attempt}{ext}") }
+}
+
+fn split_extension(name: &str) -> (&str, &str) {
+    // A leading dot marks a hidden file, not an extension.
+    let skip = usize::from(name.starts_with('.'));
+    let Some(dot) = name[skip..].rfind('.').map(|i| i + skip) else {
+        return (name, "");
+    };
+    let stem = &name[..dot];
+    if stem.len() > 4 && stem.as_bytes()[stem.len() - 4..].eq_ignore_ascii_case(b".tar") {
+        let split = dot - 4;
+        return (&name[..split], &name[split..]);
+    }
+    (stem, &name[dot..])
+}
+
+/// Relative path from directory `from` to `to` (both clean server paths).
+fn relative_path(from: &str, to: &str) -> String {
+    let from_parts: Vec<&str> = from.split('/').filter(|s| !s.is_empty()).collect();
+    let to_parts: Vec<&str> = to.split('/').filter(|s| !s.is_empty()).collect();
+    let common = from_parts.iter().zip(&to_parts).take_while(|(a, b)| a == b).count();
+    let mut parts: Vec<&str> = vec![".."; from_parts.len() - common];
+    parts.extend_from_slice(&to_parts[common..]);
+    if parts.is_empty() { ".".to_owned() } else { parts.join("/") }
+}
+
+fn cstring(name: &str) -> Result<CString> {
+    CString::new(name).map_err(|_| FsError::BadRequest("path contains a NUL byte".into()))
+}
+
+fn stat_size(st: &rfs::Stat) -> u64 {
+    u64::try_from(st.st_size).unwrap_or(0)
+}
+
+pub(crate) fn to_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// Monotonic clock in nanoseconds. Values start far above `0` so that `0`
+/// (never computed) and small values always look older than any interval.
+fn monotonic_ns() -> u64 {
+    const OFFSET: u64 = u64::MAX / 4;
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let elapsed = u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(OFFSET);
+    OFFSET.saturating_add(elapsed)
+}
