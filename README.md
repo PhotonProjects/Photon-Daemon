@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://cdn.ryvord.com/photon/logo.png" alt="Photon Panel logo" width="160">
+</p>
+
 # Photon Daemon
 
 Photon Daemon is the node daemon of **Photon Panel**. It runs the Docker
@@ -9,23 +13,6 @@ as much RAM, CPU and disk I/O as possible to the game servers. It speaks the
 Wings protocol, so a Panel that works with Wings works with Photon Daemon
 unchanged. The code is an original implementation that reuses no Wings code.
 
-```
-  ███████████      ███████████
-  █████████▀        ▀█████████
-  ███████▀            ▀███████    ██████╗ ██╗  ██╗ ██████╗ ████████╗ ██████╗ ███╗   ██╗
-  █████▀██▄          ▄██▀█████    ██╔══██╗██║  ██║██╔═══██╗╚══██╔══╝██╔═══██╗████╗  ██║
-  ███▀   ▀██▄      ▄██▀   ▀███    ██████╔╝███████║██║   ██║   ██║   ██║   ██║██╔██╗ ██║
-  ▀▀       ▀██    ██▀       ▀▀    ██╔═══╝ ██╔══██║██║   ██║   ██║   ██║   ██║██║╚██╗██║
-                                  ██║     ██║  ██║╚██████╔╝   ██║   ╚██████╔╝██║ ╚████║
-                                  ╚═╝     ╚═╝  ╚═╝ ╚═════╝    ╚═╝    ╚═════╝ ╚═╝  ╚═══╝
-  ▄▄       ▄██    ██▄       ▄▄
-  ███▄   ▄██▀      ▀██▄   ▄███    ─── D A E M O N ───  v0.1.0
-  █████▄██▀          ▀██▄█████    High performance game server daemon, written in Rust
-  ███████▄            ▄███████    Copyright © 2026 Photon Panel · AGPL-3.0-or-later
-  █████████▄        ▄█████████
-  ███████████      ███████████
-```
-
 ## Contents
 
 - [Features](#features)
@@ -35,6 +22,7 @@ unchanged. The code is an original implementation that reuses no Wings code.
 - [API](#api)
 - [Security](#security)
 - [Performance](#performance)
+- [Comparison with other daemons](#comparison-with-other-daemons)
 - [Development and tests](#development-and-tests)
 
 ## Features
@@ -261,19 +249,61 @@ In the other direction, the daemon authenticates to the Panel with
   intermediate copy on disk or in memory.
 - TLS uses rustls/ring; there is no OpenSSL.
 
-### Comparison with Wings
+## Comparison with other daemons
 
-Both daemons were measured with `tests/e2e/bench.py` under the same
-conditions:
+Photon Daemon is compared with the three Go daemons of the ecosystem:
+[Pterodactyl Wings](https://github.com/pterodactyl/wings),
+[Pelican Wings](https://github.com/pelican-dev/wings) and FeatherPanel's
+[FeatherWings](https://github.com/MythicalLTD/FeatherWings). The feature
+columns of the other daemons are based on their public repositories as of
+December 2026.
+
+### Features
+
+✓ supported, — not supported.
+
+| | Photon Daemon | Pterodactyl Wings | Pelican Wings | FeatherWings |
+|---|---|---|---|---|
+| Language | Rust | Go | Go | Go |
+| License | AGPL-3.0 | MIT | MIT | MIT |
+| Panels | Photon Panel, Wings protocol (Pterodactyl, Pelican) | Pterodactyl | Pelican | FeatherPanel |
+| Docker servers, install, power, crash detection | ✓ | ✓ | ✓ | ✓ |
+| Console websocket with permissions and revocation | ✓ | ✓ | ✓ | ✓ |
+| File manager, uploads, download tokens, remote pull | ✓ | ✓ | ✓ | ✓ |
+| Built-in SFTP | ✓ | ✓ | ✓ | ✓ |
+| Local and S3 backups, node-to-node transfers | ✓ | ✓ | ✓ | ✓ |
+| Automatic TLS (Let's Encrypt) | ✓ | ✓ | ✓ | ✓ |
+| Pelican routes (diagnostics, install logs, kept backups, delete all backups) | ✓ | — | ✓ | ✓ |
+| Prometheus metrics, health probes | — | — | — | ✓ |
+| Bandwidth accounting, speed caps and quotas | — | — | — | ✓ |
+| Per-allocation firewall rules | — | — | — | ✓ |
+| FastDL (game assets served by nginx) | — | — | — | ✓ |
+| Private networking between servers (FeatherProxy, WireGuard) | — | — | — | ✓ |
+| Schedules run by the daemon | — | — | — | ✓ |
+| File revisions, trash, search, sharing links | — | — | — | ✓ |
+| Chunked, resumable uploads | — | — | — | ✓ |
+| Google Drive, OneDrive and Dropbox backups | — | — | — | ✓ |
+| Whole-node backups | — | — | — | ✓ |
+| Configuration API, modules, self-update | — | — | — | ✓ |
+
+FeatherWings extends the protocol well beyond the other daemons; these
+extensions are not implemented in Photon Daemon yet. Photon Daemon's own focus
+is its footprint (see [Performance](#performance) and the measurements below).
+
+### Resource usage
+
+Photon Daemon and Pterodactyl Wings were measured with `tests/e2e/bench.py`
+under the same conditions:
 
 - **Machine:** Debian 13, Docker 26, 10 threads.
 - **Panel:** the same mock Panel for both.
 - **Workload:** 5 servers, each printing 10 console lines per second, with 2
   websocket clients per server (about 108 messages broadcast per second).
 
-Wings was built from source, only for this measurement.
+Wings was built from source, only for this measurement. Pelican Wings and
+FeatherWings have not been measured yet.
 
-| | Photon Daemon | Wings | Difference |
+| | Photon Daemon | Pterodactyl Wings | Difference |
 |---|---|---|---|
 | Binary size | 16.9 MiB | 35.6 MiB | −53% |
 | Idle RSS | 15.8 MiB | 31.1 MiB | −49% |
