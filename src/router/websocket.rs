@@ -168,6 +168,8 @@ struct Auth {
     exp: Option<i64>,
     /// Token identifier, matched against `ws/deny` revocations.
     jti: Option<String>,
+    /// Issue time of the token (unix seconds), checked against revocations.
+    iat: Option<i64>,
     /// Whether `token expiring` was already sent for this token.
     expiring_sent: bool,
 }
@@ -185,17 +187,32 @@ impl Auth {
 struct Limiter {
     tokens: f64,
     last: Instant,
+    /// Tokens added per second.
+    rate: f64,
+    /// Capacity of the bucket, which starts full.
+    burst: f64,
 }
 
 impl Limiter {
-    /// Tokens added per second.
-    const RATE: f64 = 10.0;
-    /// Capacity of the bucket, which starts full.
-    const BURST: f64 = 30.0;
+    fn new(rate: f64, burst: f64) -> Self {
+        Self { tokens: burst, last: Instant::now(), rate, burst }
+    }
+
+    /// Inbound messages: 10 per second, bursts of 30.
+    fn messages() -> Self {
+        Self::new(10.0, 30.0)
+    }
+
+    /// `auth` messages, limited separately so that renewing a token is never refused because
+    /// of other traffic. A renewal happens once per token lifetime (minutes), so the bucket is
+    /// always full by then.
+    fn auth() -> Self {
+        Self::new(0.5, 5.0)
+    }
 
     fn allow(&mut self) -> bool {
         let now = Instant::now();
-        self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * Self::RATE).min(Self::BURST);
+        self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * self.rate).min(self.burst);
         self.last = now;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -221,7 +238,11 @@ struct Session {
     /// (bad signature, expired...) keeps the connection and the previous
     /// authentication instead of closing it.
     ever_authenticated: bool,
+    /// When the token expired, if no new `auth` came since: the client gets `AUTH_TIMEOUT` to
+    /// send one, after which the session closes and releases its server slot.
+    expired_at: Option<Instant>,
     limiter: Limiter,
+    auth_limiter: Limiter,
     /// The throttling warning is sent once per run of rejected messages.
     throttle_warned: bool,
 }
@@ -241,7 +262,9 @@ impl Session {
             slot: None,
             auth: None,
             ever_authenticated: false,
-            limiter: Limiter { tokens: Limiter::BURST, last: Instant::now() },
+            expired_at: None,
+            limiter: Limiter::messages(),
+            auth_limiter: Limiter::auth(),
             throttle_warned: false,
         }
     }
@@ -279,23 +302,28 @@ impl Session {
                     Err(RecvError::Lagged(n)) => tracing::debug!(server = %self.server.uuid(), skipped = n, "websocket client lagging behind, skipped events"),
                     Err(RecvError::Closed) => break,
                 },
-                // A lagged receiver (more than 64 pending revocations) skips
-                // the missed ones; the sender is static, so `Closed` never
-                // happens.
+                // The sender is static, so `Closed` never happens.
                 rv = revocations.recv() => {
-                    if let Ok(r) = rv {
-                        let revoked = self
+                    let revoked = match rv {
+                        Ok(r) => self
                             .auth
                             .as_ref()
-                            .is_some_and(|a| r.matches(&a.user, self.server.uuid(), a.jti.as_deref()));
-                        if revoked {
-                            let _ = send(&mut socket, msg("jwt error", &["permissions revoked"])).await;
-                            break;
-                        }
+                            .is_some_and(|a| r.matches(&a.user, self.server.uuid(), a.jti.as_deref())),
+                        // More than 64 revocations queued up and some were skipped: one of them
+                        // may have targeted this session, so check what they leave behind.
+                        Err(_) => self.revoked_meanwhile(),
+                    };
+                    if revoked {
+                        let _ = send(&mut socket, msg("jwt error", &["permissions revoked"])).await;
+                        break;
                     }
                 }
                 _ = tick.tick() => {
                     if self.check_expiry(&mut socket).await.is_err() { break; }
+                    if self.auth.is_none() && self.expired_at.is_some_and(|t| t.elapsed() >= AUTH_TIMEOUT) {
+                        let _ = send(&mut socket, msg("jwt error", &["authentication timeout"])).await;
+                        break;
+                    }
                 }
                 _ = &mut auth_deadline, if !self.ever_authenticated => {
                     let _ = send(&mut socket, msg("jwt error", &["authentication timeout"])).await;
@@ -320,17 +348,28 @@ impl Session {
         }
     }
 
+    /// Whether the current authentication would be refused now. Used when revocation events
+    /// were missed: user and `ws/deny` revocations are recorded in denylists, and a suspended
+    /// server no longer accepts sessions (deleted servers close sessions through their bus).
+    fn revoked_meanwhile(&self) -> bool {
+        let Some(a) = &self.auth else { return false };
+        self.server.is_suspended()
+            || a.jti.as_deref().is_some_and(|j| self.server.is_jti_denied(j, a.iat))
+            || events::token_denied(self.server.uuid(), &a.user, a.iat)
+    }
+
     /// Sends `token expiring` once when 60 seconds or less remain, and
     /// `token expired` when `exp` passes (no leeway here, unlike `jwt::decode`).
-    /// An expired session stays open but unauthenticated, keeping its server
-    /// slot, until the client sends a new `auth`. Only send errors are
-    /// returned, and they close the session.
+    /// An expired session stays open but unauthenticated for `AUTH_TIMEOUT`,
+    /// waiting for a new `auth`. Only send errors are returned, and they close
+    /// the session.
     async fn check_expiry(&mut self, socket: &mut WebSocket) -> Result<(), axum::Error> {
         let now = chrono::Utc::now().timestamp();
         let Some(a) = self.auth.as_mut() else { return Ok(()) };
         let Some(exp) = a.exp else { return Ok(()) };
         if now >= exp {
             self.auth = None;
+            self.expired_at = Some(Instant::now());
             return send(socket, msg("token expired", &[])).await;
         }
         if exp - now <= 60 && !a.expiring_sent {
@@ -361,8 +400,11 @@ impl Session {
                 None => String::new(),
             }
         };
-        // `auth` is not rate limited, so renewing an expiring token always
-        // gets through.
+        // `auth` has its own bucket, so renewing an expiring token always gets through.
+        if m.event == "auth" && !self.auth_limiter.allow() {
+            self.error(socket, "Too many authentication attempts, slow down.", true).await;
+            return Flow::Continue;
+        }
         if m.event != "auth" && !self.limiter.allow() {
             if !self.throttle_warned {
                 self.throttle_warned = true;
@@ -491,6 +533,7 @@ impl Session {
             permissions: claims.permissions,
             exp: reg.exp,
             jti: reg.jti,
+            iat: reg.iat,
             expiring_sent: false,
         };
         let valid_scope = crate::router::download::has_scope(&claims.scope, "websocket");
@@ -514,6 +557,7 @@ impl Session {
         }
         self.auth = Some(auth);
         self.ever_authenticated = true;
+        self.expired_at = None;
         if send(socket, msg("auth success", &[])).await.is_err() {
             return Flow::Close;
         }
@@ -538,7 +582,8 @@ mod tests {
 
     #[test]
     fn permissions() {
-        let a = Auth { user: "u".into(), permissions: vec!["*".into()], exp: None, jti: None, expiring_sent: false };
+        let a =
+            Auth { user: "u".into(), permissions: vec!["*".into()], exp: None, jti: None, iat: None, expiring_sent: false };
         assert!(a.can(PERM_CONSOLE));
         assert!(!a.can(PERM_ERRORS));
         let a = Auth {
@@ -546,6 +591,7 @@ mod tests {
             permissions: vec!["websocket.connect".into(), "admin.websocket.errors".into()],
             exp: None,
             jti: None,
+            iat: None,
             expiring_sent: false,
         };
         assert!(a.can(PERM_ERRORS));
@@ -565,7 +611,7 @@ mod tests {
 
     #[test]
     fn limiter() {
-        let mut l = Limiter { tokens: 2.0, last: Instant::now() };
+        let mut l = Limiter::new(0.0, 2.0);
         assert!(l.allow());
         assert!(l.allow());
         assert!(!l.allow());
