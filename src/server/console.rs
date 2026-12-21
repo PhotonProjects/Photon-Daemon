@@ -53,7 +53,8 @@ fn compile(process: &ProcessConfiguration) -> Vec<Matcher> {
 #[derive(Default)]
 struct Throttle {
     window_start: Option<Instant>,
-    count: u64,
+    lines: u64,
+    bytes: u64,
     warned: bool,
 }
 
@@ -64,19 +65,22 @@ enum Decision {
 }
 
 impl Throttle {
-    fn check(&mut self, cfg: &ConsoleThrottles) -> Decision {
+    /// Accounts for a line of `len` bytes.
+    fn check(&mut self, cfg: &ConsoleThrottles, len: usize) -> Decision {
         let now = Instant::now();
         let window = Duration::from_millis(cfg.line_reset_interval.max(1));
         match self.window_start {
             Some(start) if now.duration_since(start) < window => {}
             _ => {
                 self.window_start = Some(now);
-                self.count = 0;
+                self.lines = 0;
+                self.bytes = 0;
                 self.warned = false;
             }
         }
-        self.count += 1;
-        if self.count <= cfg.lines.max(1) {
+        self.lines += 1;
+        self.bytes = self.bytes.saturating_add(len as u64);
+        if self.lines <= cfg.lines.max(1) && self.bytes <= cfg.byte_limit() {
             Decision::Allow
         } else if !self.warned {
             self.warned = true;
@@ -125,9 +129,16 @@ impl ConsoleState {
 impl Server {
     /// Handles a single console line produced by the server process.
     pub(super) fn on_console_line(&self, line: &str) {
+        // Before throttling: a dropped line may be the one marking the end
+        // of the startup.
+        if self.state() == ProcessState::Starting && self.console.is_done(line) {
+            tracing::debug!(server = %self.uuid, "detected server startup completion");
+            self.set_state(ProcessState::Running);
+        }
         let cfg = config::get();
         if cfg.throttles.enabled {
-            let decision = self.console.throttle.lock().expect("throttle lock poisoned").check(&cfg.throttles);
+            let decision =
+                self.console.throttle.lock().expect("throttle lock poisoned").check(&cfg.throttles, line.len());
             match decision {
                 Decision::Allow => {}
                 Decision::Drop => return,
@@ -136,10 +147,6 @@ impl Server {
                     return;
                 }
             }
-        }
-        if self.state() == ProcessState::Starting && self.console.is_done(line) {
-            tracing::debug!(server = %self.uuid, "detected server startup completion");
-            self.set_state(ProcessState::Running);
         }
         if self.events.has_subscribers() {
             self.events.console(line);
@@ -210,13 +217,26 @@ mod tests {
 
     #[test]
     fn throttle_window() {
-        let cfg = ConsoleThrottles { enabled: true, lines: 3, line_reset_interval: 10_000 };
+        let cfg = ConsoleThrottles { enabled: true, lines: 3, bytes: 0, line_reset_interval: 10_000 };
         let mut t = Throttle::default();
-        assert!(matches!(t.check(&cfg), Decision::Allow));
-        assert!(matches!(t.check(&cfg), Decision::Allow));
-        assert!(matches!(t.check(&cfg), Decision::Allow));
-        assert!(matches!(t.check(&cfg), Decision::DropAndWarn));
-        assert!(matches!(t.check(&cfg), Decision::Drop));
+        assert!(matches!(t.check(&cfg, 10), Decision::Allow));
+        assert!(matches!(t.check(&cfg, 10), Decision::Allow));
+        assert!(matches!(t.check(&cfg, 10), Decision::Allow));
+        assert!(matches!(t.check(&cfg, 10), Decision::DropAndWarn));
+        assert!(matches!(t.check(&cfg, 10), Decision::Drop));
+    }
+
+    #[test]
+    fn throttle_bytes() {
+        let cfg = ConsoleThrottles { enabled: true, lines: 100, bytes: 0, line_reset_interval: 10_000 };
+        assert_eq!(cfg.byte_limit(), 25_600);
+        let mut t = Throttle::default();
+        assert!(matches!(t.check(&cfg, 20_000), Decision::Allow));
+        assert!(matches!(t.check(&cfg, 5_600), Decision::Allow));
+        assert!(matches!(t.check(&cfg, 1), Decision::DropAndWarn));
+        let cfg = ConsoleThrottles { bytes: 10, ..cfg };
+        let mut t = Throttle::default();
+        assert!(matches!(t.check(&cfg, 11), Decision::DropAndWarn));
     }
 
     #[test]

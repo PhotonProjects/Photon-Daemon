@@ -177,13 +177,23 @@ pub struct ConsoleThrottles {
     pub enabled: bool,
     /// Maximum number of lines allowed per `line_reset_interval`.
     pub lines: u64,
+    /// Maximum number of bytes allowed per `line_reset_interval`, so that
+    /// huge lines or binary output cannot flood the websockets. 0 means
+    /// `lines` x 256.
+    pub bytes: u64,
     /// Window of the throttle, in milliseconds.
     pub line_reset_interval: u64,
 }
 
+impl ConsoleThrottles {
+    pub fn byte_limit(&self) -> u64 {
+        if self.bytes > 0 { self.bytes } else { self.lines.max(1).saturating_mul(256) }
+    }
+}
+
 impl Default for ConsoleThrottles {
     fn default() -> Self {
-        Self { enabled: true, lines: 2000, line_reset_interval: 100 }
+        Self { enabled: true, lines: 2000, bytes: 0, line_reset_interval: 100 }
     }
 }
 
