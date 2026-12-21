@@ -1,8 +1,10 @@
+<br>
 <p align="center">
-  <img src="https://cdn.ryvord.com/photon/logo.png" alt="Photon Panel logo" width="160">
+  <img src="https://cdn.ryvord.com/photon/logoDaemon.png" alt="Photon Daemon logo" width="400">
 </p>
 
-# Photon Daemon
+
+<br>
 
 Photon Daemon is the node daemon of **Photon Panel**. It runs the Docker
 containers of game servers, serves the HTTP/WebSocket API used by the Panel,
@@ -327,3 +329,11 @@ reported before anything starts, and the default ports (8080, 8081, 8090,
 ## License
 
 AGPL-3.0, see [LICENSE](LICENSE).
+
+## Notice
+
+<div align="center">
+  <img src="https://cdn.ryvord.com/photon/dark-fox-no-ai-notice-transparent.png" alt="No AI Notice" width="600">
+  <p><a href="https://eniko.itch.io/cute-fox-no-ai-notice" target="_blank"><strong>No AI Notice</strong></a> by Kitsune Games Team</p>
+
+</div>
