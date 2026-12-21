@@ -122,44 +122,59 @@ impl Downloads {
         }
         check_url_host(&url)?;
         let d = self.register(server.uuid(), url.as_str())?;
-        let me = self.clone();
+        // Unregisters the download even if the future is dropped early.
+        let registration = Registration { downloads: self.clone(), id: d.id.clone() };
         let dl = d.clone();
         let fut = async move {
-            let res = run(&server, &dl, url, req).await;
-            me.remove(&dl.id);
-            res
+            let _registration = registration;
+            run(&server, &dl, url, req).await
         };
         Ok((d, fut))
     }
 }
 
-/// Rejects hosts that are literal private addresses or not in the allowlist.
+struct Registration {
+    downloads: Arc<Downloads>,
+    id: String,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.downloads.remove(&self.id);
+    }
+}
+
+/// Early URL check. Literal addresses are fully checked here; host names are
+/// checked again against their resolved addresses by [`SafeResolver`].
 fn check_url_host(url: &reqwest::Url) -> Result<()> {
     let host = url.host_str().ok_or_else(|| anyhow!("URL has no host"))?;
     let allow = &config::get().api.remote_download_allowlist;
-    let host_ip = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok();
-    if let Some(ip) = host_ip {
-        if !ip_allowed(ip, allow) {
-            bail!("downloading from {ip} is not allowed");
+    match host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        Ok(ip) if !destination_allowed(None, ip, allow) => bail!("downloading from {ip} is not allowed"),
+        Ok(_) => Ok(()),
+        Err(_) if !allow.is_empty() && !host_in_allowlist(host, allow) && !allow.iter().any(|a| is_ip_rule(a)) => {
+            bail!("downloading from {host} is not allowed by the remote download allowlist")
         }
-    } else if !allow.is_empty()
-        && !host_in_allowlist(host, allow)
-        && !allow.iter().any(|a| a.contains('/') || a.parse::<IpAddr>().is_ok())
-    {
-        bail!("downloading from {host} is not allowed by the remote download allowlist");
+        Err(_) => Ok(()),
     }
-    Ok(())
+}
+
+fn is_ip_rule(rule: &str) -> bool {
+    let rule = rule.trim();
+    rule.parse::<ipnet::IpNet>().is_ok() || rule.parse::<IpAddr>().is_ok()
 }
 
 fn host_in_allowlist(host: &str, allow: &[String]) -> bool {
-    allow.iter().any(|a| {
-        let a = a.trim().trim_start_matches("*.");
-        host.eq_ignore_ascii_case(a) || host.to_ascii_lowercase().ends_with(&format!(".{}", a.to_ascii_lowercase()))
+    let host = host.to_ascii_lowercase();
+    allow.iter().filter(|a| !is_ip_rule(a)).any(|a| {
+        let a = a.trim().trim_start_matches("*.").to_ascii_lowercase();
+        !a.is_empty() && (host == a || host.ends_with(&format!(".{a}")))
     })
 }
 
 fn in_cidr_list(ip: IpAddr, allow: &[String]) -> bool {
     allow.iter().any(|a| {
+        let a = a.trim();
         if let Ok(net) = a.parse::<ipnet::IpNet>() {
             net.contains(&ip)
         } else if let Ok(single) = a.parse::<IpAddr>() {
@@ -170,18 +185,22 @@ fn in_cidr_list(ip: IpAddr, allow: &[String]) -> bool {
     })
 }
 
-/// Returns true when `ip` may be contacted.
-pub fn ip_allowed(ip: IpAddr, allow: &[String]) -> bool {
+/// Returns true when `ip`, reached through `host` (`None` for literal
+/// addresses), may be contacted.
+///
+/// - Empty allowlist: any public address.
+/// - Otherwise the allowlist is exhaustive: addresses matching one of its
+///   IP/CIDR rules, or public addresses of a host matching one of its host
+///   rules (`example.com` also covers its subdomains). Private addresses are
+///   only reachable through IP/CIDR rules.
+pub fn destination_allowed(host: Option<&str>, ip: IpAddr, allow: &[String]) -> bool {
+    if allow.is_empty() {
+        return is_public(ip);
+    }
     if in_cidr_list(ip, allow) {
         return true;
     }
-    let has_ip_rules = allow.iter().any(|a| a.contains('/') || a.parse::<IpAddr>().is_ok());
-    let has_host_rules = allow.iter().any(|a| !(a.contains('/') || a.parse::<IpAddr>().is_ok()));
-    if has_ip_rules && !has_host_rules {
-        // Strict IP allowlist: anything not listed is refused.
-        return false;
-    }
-    is_public(ip)
+    host.is_some_and(|h| host_in_allowlist(h, allow)) && is_public(ip)
 }
 
 /// Returns true for globally routable unicast addresses.
@@ -228,7 +247,8 @@ impl reqwest::dns::Resolve for SafeResolver {
         Box::pin(async move {
             let allow = config::get().api.remote_download_allowlist.clone();
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let allowed: Vec<SocketAddr> = addrs.into_iter().filter(|a| ip_allowed(a.ip(), &allow)).collect();
+            let allowed: Vec<SocketAddr> =
+                addrs.into_iter().filter(|a| destination_allowed(Some(&host), a.ip(), &allow)).collect();
             if allowed.is_empty() {
                 return Err(format!("{host} resolves to a forbidden address").into());
             }
@@ -369,11 +389,29 @@ mod tests {
 
     #[test]
     fn allowlist() {
-        let allow = vec!["10.0.0.0/8".to_string()];
-        assert!(ip_allowed("10.1.2.3".parse().unwrap(), &allow));
-        assert!(!ip_allowed("1.1.1.1".parse().unwrap(), &allow));
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let none: Vec<String> = vec![];
+        assert!(destination_allowed(Some("a.com"), ip("1.1.1.1"), &none));
+        assert!(!destination_allowed(Some("a.com"), ip("10.0.0.1"), &none));
+
+        let cidr = vec!["10.0.0.0/8".to_string()];
+        assert!(destination_allowed(Some("any.host"), ip("10.1.2.3"), &cidr));
+        assert!(destination_allowed(None, ip("10.1.2.3"), &cidr));
+        assert!(!destination_allowed(Some("any.host"), ip("1.1.1.1"), &cidr));
+
+        let mixed = vec!["example.com".to_string(), "10.0.0.0/8".to_string()];
+        assert!(destination_allowed(Some("cdn.example.com"), ip("1.1.1.1"), &mixed));
+        assert!(destination_allowed(Some("other.net"), ip("10.0.0.7"), &mixed));
+        // A host rule does not open the whole internet, nor private networks.
+        assert!(!destination_allowed(Some("other.net"), ip("1.1.1.1"), &mixed));
+        assert!(!destination_allowed(Some("example.com"), ip("192.168.0.1"), &mixed));
+        // Literal public addresses are not covered by host rules.
+        assert!(!destination_allowed(None, ip("1.1.1.1"), &["example.com".to_string()]));
+
         assert!(host_in_allowlist("cdn.example.com", &["example.com".to_string()]));
+        assert!(host_in_allowlist("CDN.Example.com", &["*.example.com".to_string()]));
         assert!(!host_in_allowlist("example.com.evil.net", &["example.com".to_string()]));
+        assert!(!host_in_allowlist("anything", &["".to_string()]));
     }
 
     #[test]

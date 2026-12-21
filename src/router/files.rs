@@ -309,7 +309,11 @@ pub async fn pull(
     let (download, fut) =
         state.manager.downloads.start(s.clone(), req).map_err(|e| ApiError::bad_request(e.to_string()))?;
     if body.foreground {
-        let stat = fut.await.map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        // Run in a task: a client going away must not abort the write midway.
+        let stat = tokio::spawn(fut)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
         return Ok(Json(stat).into_response());
     }
     let id = download.id.clone();

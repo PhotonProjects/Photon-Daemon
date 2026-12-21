@@ -119,9 +119,11 @@ pub struct ApiConfiguration {
     pub ssl: SslConfiguration,
     /// Disables the "pull remote file" feature entirely.
     pub disable_remote_download: bool,
-    /// Optional allowlist (hosts or CIDRs) for remote downloads. When empty any
-    /// public address is allowed; private addresses are always refused unless
-    /// explicitly allowed here.
+    /// Optional allowlist for remote downloads. When empty any public address
+    /// is allowed. Otherwise only the listed destinations are: IP/CIDR rules
+    /// match the resolved address (the only way to reach private networks),
+    /// host rules (`example.com`, also covering subdomains) allow the public
+    /// addresses of matching hosts.
     pub remote_download_allowlist: Vec<String>,
     /// Maximum size of an uploaded file, in MiB.
     pub upload_limit: u64,
