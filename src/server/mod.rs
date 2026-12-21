@@ -360,12 +360,16 @@ impl Server {
                 tracing::info!(server = %self.uuid, "server has been suspended, stopping it");
                 self.cancel_start();
                 // Spawned because this may run inside a power action that holds `power_lock`.
-                // The stop is the egg's graceful stop; it is not escalated to a kill.
+                // The egg's graceful stop is tried first; a process still running after a
+                // minute is killed, a suspended server must not keep running.
                 let me = self.clone();
                 tokio::spawn(async move {
                     let wait = Some(std::time::Duration::from_secs(120));
                     if let Err(e) = me.clone().power_action_boxed(PowerAction::Stop, wait).await {
                         tracing::warn!(server = %me.uuid, error = %e, "unable to stop suspended server");
+                    }
+                    if let Err(e) = me.wait_for_stop(std::time::Duration::from_secs(60), true).await {
+                        tracing::warn!(server = %me.uuid, error = %e, "unable to kill suspended server");
                     }
                 });
             }

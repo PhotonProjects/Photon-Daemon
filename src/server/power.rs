@@ -491,20 +491,21 @@ impl Server {
         // caller decides when to escalate to a kill.
         // Apart from a 404, the state is tracked through the attach stream rather than this
         // call. Docker only answers once the container has stopped, so a stop lasting longer
-        // than the client timeout (see `docker::connect`) ends here with a timeout error and a
-        // warning.
+        // than the client timeout (see `docker::connect`) ends here with a timeout error that
+        // does not mean the stop failed.
         let uuid = self.uuid.clone();
         let me = self.clone();
         tokio::spawn(async move {
             let opts = StopContainerOptions { t: Some(-1), signal: None };
-            // 404: the container is gone. bollard already reports a 304 (container already
-            // stopped) as success, so the 304 test below is only defensive.
-            if let Err(e) = docker::client().stop_container(&uuid, Some(opts)).await {
-                if docker::is_not_found(&e) {
-                    me.set_state(ProcessState::Offline);
-                } else if !matches!(e, bollard::errors::Error::DockerResponseServerError { status_code: 304, .. }) {
-                    tracing::warn!(server = %uuid, error = %e, "unable to stop container");
+            // 404: the container is gone. A 304 (container already stopped) is reported as
+            // success by bollard.
+            match docker::client().stop_container(&uuid, Some(opts)).await {
+                Ok(_) => {}
+                Err(e) if docker::is_not_found(&e) => me.set_state(ProcessState::Offline),
+                Err(bollard::errors::Error::RequestTimeoutError) => {
+                    tracing::debug!(server = %uuid, "container still stopping after the docker client timeout")
                 }
+                Err(e) => tracing::warn!(server = %uuid, error = %e, "unable to stop container"),
             }
         });
         Ok(())

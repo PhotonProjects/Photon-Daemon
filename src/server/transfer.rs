@@ -148,10 +148,10 @@ pub async fn push(server: Arc<Server>, transfer: Arc<Transfer>, url: String, tok
             bail!("transfer cancelled");
         }
     };
-    // Checked before the HTTP status: if the producer failed (or the destination dropped the
-    // body early), its error is the one reported.
     let produced = producer.await.context("archive task panicked")?;
-    let (checksum, size) = produced?;
+    // Checked before the producer result: when the destination rejects the transfer early,
+    // the producer only sees a closed channel, and the destination's answer is what explains
+    // the failure.
     if !response.status().is_success() {
         let status_code = response.status();
         let body = response.text().await.unwrap_or_default();
@@ -160,6 +160,7 @@ pub async fn push(server: Arc<Server>, transfer: Arc<Transfer>, url: String, tok
             body.chars().take(300).collect::<String>()
         );
     }
+    let (checksum, size) = produced?;
     log(
         &server,
         &format!(
