@@ -1,4 +1,5 @@
-//! Node level endpoints.
+//! Node level endpoints (`/api/system...`, `/api/servers`, `/api/update`,
+//! `/api/deauthorize-user`), all called by the Panel with the node token.
 
 use std::collections::HashMap;
 
@@ -15,6 +16,8 @@ use crate::environment::docker;
 use crate::events;
 use crate::system;
 
+/// `GET /api/system`: daemon version, architecture, CPU count and kernel;
+/// `?v=2` returns the detailed form, Docker information included.
 pub async fn get_system(Query(q): Query<HashMap<String, String>>) -> Response {
     if q.get("v").map(|v| v == "2").unwrap_or(false) {
         return Json(system::detailed().await).into_response();
@@ -24,6 +27,9 @@ pub async fn get_system(Query(q): Query<HashMap<String, String>>) -> Response {
 
 /// Diagnostics report (`GET /api/diagnostics`), same content as the
 /// `photon-daemon diagnostics` command.
+///
+/// Query flags: `include_endpoints` (default false), `include_logs` (default
+/// true) and `log_lines` (200 by default, clamped to 1..=500).
 pub async fn get_diagnostics(Query(q): Query<HashMap<String, String>>) -> Response {
     let flag =
         |k: &str, default: bool| q.get(k).map_or(default, |v| matches!(v.as_str(), "1" | "true" | "TRUE" | "True"));
@@ -37,14 +43,19 @@ pub async fn get_diagnostics(Query(q): Query<HashMap<String, String>>) -> Respon
     ([(axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8")], report).into_response()
 }
 
+/// `GET /api/system/utilization`: host CPU, memory and disk usage. Takes about
+/// 250 ms, the CPU sampling window.
 pub async fn get_utilization() -> Response {
     Json(system::utilization().await).into_response()
 }
 
+/// `GET /api/system/ips`: addresses configured on the host, loopback and
+/// link-local excluded.
 pub async fn get_ips() -> Response {
     Json(serde_json::json!({ "ip_addresses": system::ip_addresses() })).into_response()
 }
 
+/// `GET /api/system/docker/disk`: Docker disk usage, sizes in bytes.
 pub async fn get_docker_disk() -> ApiResult<Response> {
     let d = docker::client();
     // Docker >= 29 (API 1.52) returns aggregated usage; older engines return
@@ -84,6 +95,9 @@ pub async fn get_docker_disk() -> ApiResult<Response> {
     .into_response())
 }
 
+/// `DELETE /api/system/docker/image/prune`. The `dangling=false` filter removes
+/// every image no container uses, not only untagged ones (like
+/// `docker image prune -a`).
 pub async fn prune_images() -> ApiResult<Response> {
     let mut filters = HashMap::new();
     filters.insert("dangling".to_string(), vec!["false".to_string()]);
@@ -98,7 +112,8 @@ pub async fn prune_images() -> ApiResult<Response> {
     .into_response())
 }
 
-/// Recursively merges `patch` into `base`.
+/// Recursively merges `patch` into `base`. Objects are merged key by key; any
+/// other value, arrays included, replaces the existing one.
 fn merge(base: &mut serde_json::Value, patch: serde_json::Value) {
     match (base, patch) {
         (serde_json::Value::Object(b), serde_json::Value::Object(p)) => {
@@ -111,6 +126,11 @@ fn merge(base: &mut serde_json::Value, patch: serde_json::Value) {
 }
 
 /// Configuration pushed by the Panel.
+///
+/// The body may be partial: it is merged over the current configuration, then
+/// validated, saved and applied in memory. Settings that are only read at boot
+/// (listen addresses, TLS, runtime size...) take effect after a restart. The
+/// answer is `{"applied": false}` when `ignore_panel_config_updates` is set.
 pub async fn post_update(Json(body): Json<serde_json::Value>) -> ApiResult<Response> {
     let current = config::get();
     if current.ignore_panel_config_updates {
@@ -140,6 +160,7 @@ pub async fn post_update(Json(body): Json<serde_json::Value>) -> ApiResult<Respo
     Ok(Json(serde_json::json!({ "applied": true })).into_response())
 }
 
+/// `GET /api/servers`: state and usage of every server on the node.
 pub async fn list_servers(State(state): State<AppState>) -> Response {
     let views: Vec<_> = state.manager.all().iter().map(|s| s.api_view()).collect();
     Json(views).into_response()
@@ -148,10 +169,14 @@ pub async fn list_servers(State(state): State<AppState>) -> Response {
 #[derive(Deserialize)]
 pub struct CreateServer {
     uuid: String,
+    /// Starts the server once its installation succeeds.
     #[serde(default)]
     start_on_completion: bool,
 }
 
+/// `POST /api/servers`: fetches the server definition from the Panel, creates
+/// its data directory, then installs it in the background (the installer
+/// reports the result to the Panel).
 pub async fn create_server(State(state): State<AppState>, Json(body): Json<CreateServer>) -> ApiResult<Response> {
     if uuid::Uuid::parse_str(&body.uuid).is_err() {
         return Err(ApiError::unprocessable("invalid server uuid"));
@@ -183,11 +208,15 @@ pub async fn create_server(State(state): State<AppState>, Json(body): Json<Creat
 
 #[derive(Deserialize)]
 pub struct Deauthorize {
+    /// UUID of the user.
     user: String,
+    /// Servers the revocation applies to; empty means every server.
     #[serde(default)]
     servers: Vec<String>,
 }
 
+/// `POST /api/deauthorize-user`: closes the user's websocket and SFTP sessions
+/// and refuses the websocket tokens already issued to them.
 pub async fn post_deauthorize(Json(body): Json<Deauthorize>) -> Response {
     tracing::debug!(user = %body.user, servers = body.servers.len(), "revoking user sessions");
     events::revoke(events::Revocation { user: Some(body.user), servers: body.servers, jtis: vec![] });

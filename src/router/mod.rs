@@ -1,5 +1,15 @@
 //! HTTP API consumed by the Panel and by browsers (websocket, downloads,
 //! uploads).
+//!
+//! Three authentication schemes coexist:
+//! - routes called by the Panel (`/api/...`) require the node token as a bearer
+//!   token (`require_token`);
+//! - the console websocket, `/download/*` and `/upload/file` are opened by
+//!   browsers, which never see the node token: they present a short lived JWT
+//!   that the Panel signed with the node token (first websocket message, or
+//!   `token` query parameter);
+//! - `POST /api/transfers` is called by the source node of a transfer with a
+//!   JWT the Panel issued for this node.
 
 mod download;
 mod error;
@@ -44,12 +54,18 @@ impl FromRef<AppState> for Arc<Manager> {
 }
 
 /// Extracts the `{server}` path parameter and resolves it to a server.
+///
+/// Unknown servers are answered with the same 404 as Wings: the Panel relies on
+/// that status, for instance to complete the deletion of a server that is
+/// already gone from the node.
 pub struct ServerParam(pub Arc<Server>);
 
 impl FromRequestParts<AppState> for ServerParam {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        // Decoded as a map because nested routes carry other parameters too
+        // (`{backup}`, `{download}`).
         let Path(params): Path<std::collections::HashMap<String, String>> = Path::from_request_parts(parts, state)
             .await
             .map_err(|_| ApiError::not_found("The requested resource does not exist on this instance."))?;
@@ -63,6 +79,9 @@ impl FromRequestParts<AppState> for ServerParam {
 }
 
 /// Constant time comparison of two byte strings.
+///
+/// Only the length check returns early: it reveals the length of the secret,
+/// not its content.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -71,6 +90,11 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Requires `Authorization: Bearer <node token>`.
+///
+/// A missing or malformed header is 401, a wrong token 403. The expected token
+/// is read from the configuration on every request, so a token pushed through
+/// `POST /api/update` applies at once. An empty configured token refuses every
+/// request, so an unconfigured node cannot be driven with an empty bearer.
 async fn require_token(req: Request, next: Next) -> Response {
     let header = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("");
     let Some(token) = header.strip_prefix("Bearer ").or_else(|| header.strip_prefix("bearer ")) else {
@@ -87,6 +111,9 @@ async fn require_token(req: Request, next: Next) -> Response {
 }
 
 /// Adds a request identifier and common headers to every response.
+///
+/// The identifier is not passed to handlers: it only ties a response to its
+/// debug log line.
 async fn common_headers(req: Request, next: Next) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
     let method = req.method().clone();
@@ -102,7 +129,9 @@ async fn common_headers(req: Request, next: Next) -> Response {
     res
 }
 
-/// Origin (`scheme://host[:port]`) of a URL.
+/// Origin (`scheme://host[:port]`) of a URL. Default ports are omitted, as
+/// browsers do in the `Origin` header. Unparsable values are returned as given,
+/// minus a trailing slash.
 pub fn origin_of(url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(u) => u.origin().ascii_serialization(),
@@ -111,6 +140,9 @@ pub fn origin_of(url: &str) -> String {
 }
 
 /// Returns true when a browser `Origin` is allowed (Panel or allowed_origins).
+///
+/// Comparisons are exact (scheme, host and port); a `*` entry in
+/// `allowed_origins` allows every origin.
 pub fn origin_allowed(origin: &str) -> bool {
     let cfg = config::get();
     let origin = origin.trim_end_matches('/');
@@ -120,6 +152,9 @@ pub fn origin_allowed(origin: &str) -> bool {
     cfg.allowed_origins.iter().any(|o| o == "*" || o.trim_end_matches('/') == origin)
 }
 
+/// CORS policy for browsers calling the daemon directly. Only allowed origins
+/// are echoed back (required with credentials); browsers cache a preflight for
+/// 2 hours, the maximum Chromium honours.
 fn cors() -> CorsLayer {
     let layer = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
@@ -173,6 +208,9 @@ pub fn build(state: AppState) -> Router {
         .route("/files/pull", get(files::list_pulls).post(files::pull))
         .route("/files/pull/{download}", delete(files::delete_pull));
 
+    // Routes called by the Panel with the node token. `route_layer` only wraps
+    // matched routes, so unknown paths still reach the 404 fallback instead of
+    // being answered with 401.
     let protected = Router::new()
         .route("/api/system", get(system::get_system))
         .route("/api/diagnostics", get(system::get_diagnostics))
@@ -188,6 +226,11 @@ pub fn build(state: AppState) -> Router {
         .nest("/api/servers/{server}", server_routes)
         .route_layer(middleware::from_fn(require_token));
 
+    // The routes below authenticate on their own (JWT in the first websocket
+    // message, in the `token` query parameter or in `Authorization`). Request
+    // bodies are limited to 8 MiB, except where they are streamed to disk: file
+    // writes (disk quota only), uploads (`api.upload_limit` per file) and
+    // transfer archives.
     Router::new()
         .route("/", get(|| async { (StatusCode::OK, "Photon Daemon") }))
         .route("/download/backup", get(download::get_backup))
@@ -204,8 +247,12 @@ pub fn build(state: AppState) -> Router {
 }
 
 /// Serves the API until `shutdown` is cancelled.
+///
+/// The listen address and TLS settings are read once: changing them through
+/// `POST /api/update` takes effect after a restart.
 pub async fn serve(state: AppState, shutdown: CancellationToken) -> Result<()> {
     let cfg = config::get();
+    // `api.host` may be a bare IPv6 address, which only parses once bracketed.
     let addr: SocketAddr = format!("{}:{}", cfg.api.host, cfg.api.port)
         .parse()
         .or_else(|_| format!("[{}]:{}", cfg.api.host, cfg.api.port).parse())
@@ -214,6 +261,8 @@ pub async fn serve(state: AppState, shutdown: CancellationToken) -> Result<()> {
 
     let handle = axum_server::Handle::new();
     let h = handle.clone();
+    // Open connections (downloads, websockets) get 10 seconds to finish, then
+    // they are closed.
     tokio::spawn(async move {
         shutdown.cancelled().await;
         h.graceful_shutdown(Some(Duration::from_secs(10)));
@@ -234,6 +283,11 @@ pub async fn serve(state: AppState, shutdown: CancellationToken) -> Result<()> {
 }
 
 /// Reloads the TLS certificate when the files change (e.g. certbot renewal).
+///
+/// The modification times of both files are polled every hour, so a renewed
+/// certificate (certbot or `--auto-tls`) is served within an hour. `last` is
+/// updated even when the reload fails: a failed reload is only retried after
+/// the files change again. The task is detached and ends with the runtime.
 fn spawn_certificate_reload(tls: axum_server::tls_rustls::RustlsConfig, cert: String, key: String) {
     tokio::spawn(async move {
         let mtime = |p: &str| std::fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -255,12 +309,15 @@ fn spawn_certificate_reload(tls: axum_server::tls_rustls::RustlsConfig, cert: St
 }
 
 /// IP of the client, honouring `X-Forwarded-For` from trusted proxies.
+/// Empty when the peer address is unknown.
 pub fn client_ip(headers: &axum::http::HeaderMap, peer: Option<SocketAddr>) -> String {
     let Some(peer_ip) = peer.map(|p| p.ip()) else { return String::new() };
     let cfg = config::get();
     resolve_client_ip(headers, peer_ip, &cfg.api.trusted_proxies).to_string()
 }
 
+/// `proxies` entries are CIDRs or single addresses; invalid entries never
+/// match.
 fn is_trusted(ip: &IpAddr, proxies: &[String]) -> bool {
     proxies.iter().any(|t| {
         t.parse::<ipnet::IpNet>().map(|n| n.contains(ip)).unwrap_or(false)
@@ -268,6 +325,8 @@ fn is_trusted(ip: &IpAddr, proxies: &[String]) -> bool {
     })
 }
 
+/// Accepts a bare address or `address:port` (`[v6]:port`): some proxies append
+/// the client port.
 fn parse_ip(s: &str) -> Option<IpAddr> {
     let s = s.trim();
     s.parse::<IpAddr>().ok().or_else(|| s.parse::<SocketAddr>().ok().map(|a| a.ip()))
@@ -284,6 +343,8 @@ fn resolve_client_ip(headers: &axum::http::HeaderMap, peer: IpAddr, proxies: &[S
     let forwarded: Vec<&str> =
         headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).collect();
     if !forwarded.is_empty() {
+        // When every hop is trusted, the leftmost one is the client. An
+        // unparsable entry stops the walk at the last address that parsed.
         let mut client = peer;
         for entry in forwarded.iter().rev() {
             let Some(ip) = parse_ip(entry) else { break };
@@ -294,6 +355,8 @@ fn resolve_client_ip(headers: &axum::http::HeaderMap, peer: IpAddr, proxies: &[S
         }
         return client;
     }
+    // Without `X-Forwarded-For`, a trusted proxy may pass the client address in
+    // `X-Real-IP` instead.
     headers.get("x-real-ip").and_then(|v| v.to_str().ok()).and_then(parse_ip).unwrap_or(peer)
 }
 

@@ -3,6 +3,13 @@
 //! Protocol: JSON messages `{"event": "...", "args": ["..."]}`. The client
 //! authenticates by sending `auth` with a JWT signed by the Panel, then
 //! receives server events according to its permissions.
+//!
+//! Panel tokens are short lived: the daemon sends `token expiring` when less
+//! than a minute remains and `token expired` once `exp` passes; the client then
+//! sends `auth` again with a fresh token on the same connection. The session
+//! is closed when its token is revoked (`/api/deauthorize-user`, `ws/deny`),
+//! when the server is deleted, when the first `auth` fails or does not come in
+//! time, or when an `auth` presents a token that is not allowed on this server.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -33,8 +40,12 @@ const MAX_PENDING_PER_IP: usize = 20;
 const MAX_INBOUND_SIZE: usize = 64 * 1024;
 /// Time allowed to send the `auth` message after connecting.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Shown instead of internal error details to users without
+/// `admin.websocket.errors`.
 const GENERIC_ERROR: &str = "An unexpected error was encountered while handling this request.";
 
+// Panel permission names, found in the `permissions` claim of the token. `*`
+// grants all of them except the `admin.*` ones (see `Auth::can`).
 const PERM_CONNECT: &str = "websocket.connect";
 const PERM_CONSOLE: &str = "control.console";
 const PERM_START: &str = "control.start";
@@ -46,6 +57,9 @@ const PERM_TRANSFER: &str = "admin.websocket.transfer";
 const PERM_BACKUPS: &str = "backup.read";
 
 /// Counts connections per key (server or address) up to a limit.
+///
+/// The map is shared by every session; a key is removed when its count drops
+/// to zero, so it does not grow with every address ever seen.
 struct Slots {
     limit: usize,
     used: LazyLock<Mutex<HashMap<String, usize>>>,
@@ -67,7 +81,9 @@ impl Slots {
     }
 }
 
+/// Authenticated sessions, keyed by server UUID.
 static SERVER_SLOTS: Slots = Slots::new(MAX_CONNECTIONS_PER_SERVER);
+/// Sessions not authenticated yet, keyed by client IP.
 static PENDING_SLOTS: Slots = Slots::new(MAX_PENDING_PER_IP);
 
 /// Releases its slot when dropped.
@@ -88,6 +104,8 @@ impl Drop for Slot {
     }
 }
 
+/// Upgrade endpoint. It is not behind the node token: browsers connect
+/// directly and authenticate with their first `auth` message.
 pub async fn handler(
     State(state): State<AppState>,
     Path(params): Path<HashMap<String, String>>,
@@ -99,6 +117,9 @@ pub async fn handler(
     let Some(server) = state.manager.get(&uuid) else {
         return ApiError::not_found("The requested resource does not exist on this instance.").into_response();
     };
+    // Browsers always send `Origin`: refusing foreign origins blocks
+    // cross-site websocket hijacking. Clients without the header are not
+    // browsers and still need a valid token.
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok())
         && !origin_allowed(origin)
     {
@@ -106,6 +127,7 @@ pub async fn handler(
         return ApiError::forbidden("Origin not allowed.").into_response();
     }
     let ip = client_ip(&headers, Some(peer));
+    // Taken before the upgrade, so excess connections get a plain 429.
     let Some(pending) = PENDING_SLOTS.acquire(&ip) else {
         return ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "Too many pending websocket connections.")
             .into_response();
@@ -115,13 +137,16 @@ pub async fn handler(
         .on_upgrade(move |socket| Session::new(server, ip, pending).run(socket))
 }
 
+/// Message sent by the client.
 #[derive(Deserialize)]
 struct Incoming {
     event: String,
+    /// Usually strings; other JSON values are used in their JSON form.
     #[serde(default)]
     args: Vec<serde_json::Value>,
 }
 
+/// Claims of a websocket token issued by the Panel.
 #[derive(Deserialize)]
 struct WebsocketClaims {
     #[serde(default)]
@@ -134,28 +159,38 @@ struct WebsocketClaims {
     scope: Option<String>,
 }
 
+/// Authentication of a session, replaced by every successful `auth`.
 struct Auth {
+    /// UUID of the user the token was issued to.
     user: String,
     permissions: Vec<String>,
+    /// Expiry of the token (unix seconds); `None` never expires.
     exp: Option<i64>,
+    /// Token identifier, matched against `ws/deny` revocations.
     jti: Option<String>,
+    /// Whether `token expiring` was already sent for this token.
     expiring_sent: bool,
 }
 
 impl Auth {
+    /// `*` grants every permission except the administrative ones (`admin.*`),
+    /// which must be listed explicitly.
     fn can(&self, p: &str) -> bool {
         self.permissions.iter().any(|k| k == p || (k == "*" && !p.starts_with("admin")))
     }
 }
 
-/// Token bucket limiting inbound messages.
+/// Token bucket limiting inbound messages: 10 per second on average, bursts of
+/// up to 30.
 struct Limiter {
     tokens: f64,
     last: Instant,
 }
 
 impl Limiter {
+    /// Tokens added per second.
     const RATE: f64 = 10.0;
+    /// Capacity of the bucket, which starts full.
     const BURST: f64 = 30.0;
 
     fn allow(&mut self) -> bool {
@@ -178,9 +213,16 @@ struct Session {
     pending: Option<Slot>,
     /// Server connection slot, taken on the first successful authentication.
     slot: Option<Slot>,
+    /// Current authentication; `None` before the first `auth` and after the
+    /// token expired.
     auth: Option<Auth>,
+    /// Set by the first successful `auth`. From then on the authentication
+    /// deadline no longer applies, and an `auth` whose token does not decode
+    /// (bad signature, expired...) keeps the connection and the previous
+    /// authentication instead of closing it.
     ever_authenticated: bool,
     limiter: Limiter,
+    /// The throttling warning is sent once per run of rejected messages.
     throttle_warned: bool,
 }
 
@@ -204,9 +246,14 @@ impl Session {
         }
     }
 
+    /// Session loop. Everything runs on this single task: while a message is
+    /// being handled (e.g. `send logs`), events are not forwarded.
     async fn run(mut self, mut socket: WebSocket) {
+        // Subscribed right away; events received before authentication are
+        // dropped by `authorized`.
         let mut events_rx = self.server.events().subscribe();
         let mut revocations = events::subscribe_revocations();
+        // Token expiry is checked every 10 seconds.
         let mut tick = tokio::time::interval(Duration::from_secs(10));
         let auth_deadline = tokio::time::sleep(AUTH_TIMEOUT);
         tokio::pin!(auth_deadline);
@@ -232,6 +279,9 @@ impl Session {
                     Err(RecvError::Lagged(n)) => tracing::debug!(server = %self.server.uuid(), skipped = n, "websocket client lagging behind, skipped events"),
                     Err(RecvError::Closed) => break,
                 },
+                // A lagged receiver (more than 64 pending revocations) skips
+                // the missed ones; the sender is static, so `Closed` never
+                // happens.
                 rv = revocations.recv() => {
                     if let Ok(r) = rv {
                         let revoked = self
@@ -251,12 +301,15 @@ impl Session {
                     let _ = send(&mut socket, msg("jwt error", &["authentication timeout"])).await;
                     break;
                 }
+                // Cancelled when the server is removed from the node.
                 _ = ctx.cancelled() => break,
             }
         }
         let _ = socket.send(Message::Close(None)).await;
     }
 
+    /// Whether the event may be forwarded: nothing before authentication (or
+    /// after expiry), then according to the event scope.
     fn authorized(&self, e: &Event) -> bool {
         let Some(a) = &self.auth else { return false };
         match e.scope() {
@@ -267,6 +320,11 @@ impl Session {
         }
     }
 
+    /// Sends `token expiring` once when 60 seconds or less remain, and
+    /// `token expired` when `exp` passes (no leeway here, unlike `jwt::decode`).
+    /// An expired session stays open but unauthenticated, keeping its server
+    /// slot, until the client sends a new `auth`. Only send errors are
+    /// returned, and they close the session.
     async fn check_expiry(&mut self, socket: &mut WebSocket) -> Result<(), axum::Error> {
         let now = chrono::Utc::now().timestamp();
         let Some(a) = self.auth.as_mut() else { return Ok(()) };
@@ -282,11 +340,16 @@ impl Session {
         Ok(())
     }
 
+    /// Sends a `daemon error`. Messages not marked `user_visible` are only
+    /// shown to holders of `admin.websocket.errors`; others get
+    /// `GENERIC_ERROR`.
     async fn error(&self, socket: &mut WebSocket, message: &str, user_visible: bool) {
         let show = user_visible || self.auth.as_ref().map(|a| a.can(PERM_ERRORS)).unwrap_or(false);
         let _ = send(socket, msg("daemon error", &[if show { message } else { GENERIC_ERROR }])).await;
     }
 
+    /// Handles one client message. Malformed or unknown messages, and actions
+    /// the token does not permit, are silently ignored.
     async fn on_message(&mut self, socket: &mut WebSocket, text: &str) -> Flow {
         let Ok(m) = serde_json::from_str::<Incoming>(text) else {
             return Flow::Continue;
@@ -298,6 +361,8 @@ impl Session {
                 None => String::new(),
             }
         };
+        // `auth` is not rate limited, so renewing an expiring token always
+        // gets through.
         if m.event != "auth" && !self.limiter.allow() {
             if !self.throttle_warned {
                 self.throttle_warned = true;
@@ -316,6 +381,8 @@ impl Session {
         };
         let user = auth.user.clone();
 
+        // `send logs` and `send stats` only require an authenticated session
+        // (`websocket.connect`).
         match m.event.as_str() {
             "send logs" => {
                 let count = config::get().system.websocket_log_count.max(1);
@@ -333,6 +400,8 @@ impl Session {
                 }
             }
             "send command" => {
+                // Ignored without `control.console` or while the server is not
+                // running; only a failed write to the console is reported.
                 if !auth.can(PERM_CONSOLE) {
                     return Flow::Continue;
                 }
@@ -352,6 +421,7 @@ impl Session {
                 );
             }
             "set state" => {
+                // As in the Panel, `kill` is covered by `control.stop`.
                 let (action, perm) = match arg(0).as_str() {
                     "start" => (PowerAction::Start, PERM_START),
                     "stop" => (PowerAction::Stop, PERM_STOP),
@@ -362,6 +432,7 @@ impl Session {
                 if !auth.can(perm) {
                     return Flow::Continue;
                 }
+                // Recorded when requested, whether or not the action succeeds.
                 activity::record(
                     Activity::new(self.server.uuid(), format!("server:power.{}", action.as_str()))
                         .user(Some(user))
@@ -385,6 +456,9 @@ impl Session {
                             Ok(())
                         }
                     }
+                    // Stop and kill only signal the process and do not wait for
+                    // it to exit, so they run inline. `None`: fail at once if
+                    // another power action is in progress.
                     _ => self.server.handle_power_action(action, None).await,
                 };
                 if let Err(e) = res {
@@ -397,6 +471,11 @@ impl Session {
         Flow::Continue
     }
 
+    /// Handles `auth`, both the first one and token renewals. A token that does
+    /// not decode only closes a session that never authenticated; a valid token
+    /// that is not allowed here (other server, missing `websocket.connect` or
+    /// scope, revoked) always closes it. The first success trades the pending
+    /// slot for a server slot and sends the current status.
     async fn authenticate(&mut self, socket: &mut WebSocket, token: &str) -> Flow {
         let secret = config::get().token.clone();
         let decoded = jwt::decode::<WebsocketClaims>(token, secret.as_bytes());
@@ -415,6 +494,9 @@ impl Session {
             expiring_sent: false,
         };
         let valid_scope = crate::router::download::has_scope(&claims.scope, "websocket");
+        // Revoked by identifier (`ws/deny`), issued to a user deauthorized
+        // since, or issued before the daemon booted (revocations are lost on
+        // restart).
         let denied = auth.jti.as_deref().is_some_and(|j| self.server.is_jti_denied(j, reg.iat))
             || events::token_denied(self.server.uuid(), &auth.user, reg.iat);
         if claims.server_uuid != self.server.uuid() || !auth.can(PERM_CONNECT) || !valid_scope || denied {

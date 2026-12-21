@@ -17,6 +17,9 @@ pub fn tune_allocator() {
 }
 
 /// Returns freed heap memory to the operating system (glibc only).
+///
+/// The boot sequence calls it every 2 minutes on the blocking pool, since
+/// trimming a large heap is not instantaneous.
 pub fn release_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc")))]
     // SAFETY: malloc_trim is thread safe and has no preconditions.
@@ -38,7 +41,7 @@ pub fn init_crypto() {
     });
 }
 
-/// Formats a byte count using binary units.
+/// Formats a byte count using binary units: `512 B`, `1.50 KiB`, up to PiB.
 pub fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let mut v = bytes as f64;
@@ -51,6 +54,10 @@ pub fn human_bytes(bytes: u64) -> String {
 }
 
 /// Removes ANSI escape sequences (CSI and OSC) from a string.
+///
+/// Any other escape drops `ESC` and the character after it. An unterminated
+/// sequence swallows the rest of the string. Borrows when there is nothing to
+/// strip.
 pub fn strip_ansi(s: &str) -> std::borrow::Cow<'_, str> {
     if !s.contains('\x1b') {
         return std::borrow::Cow::Borrowed(s);
@@ -103,6 +110,8 @@ pub fn sd_notify(state: &str) {
         Ok(s) => s,
         Err(_) => return,
     };
+    // `NOTIFY_SOCKET` is a filesystem path or, with a leading `@`, the name of
+    // an abstract socket.
     if let Some(abstract_name) = path.strip_prefix('@') {
         use std::os::linux::net::SocketAddrExt;
         if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes()) {
@@ -114,6 +123,10 @@ pub fn sd_notify(state: &str) {
 }
 
 /// Drop guard running a closure when it goes out of scope.
+///
+/// Used to reset busy flags and remove temporary files on every exit path,
+/// early returns and panics included. Bind it to a named variable (`_guard`):
+/// `let _ = Defer::new(..)` runs the closure immediately.
 pub struct Defer<F: FnOnce()>(Option<F>);
 
 impl<F: FnOnce()> Defer<F> {

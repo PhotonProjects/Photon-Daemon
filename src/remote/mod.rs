@@ -1,4 +1,8 @@
 //! HTTP client used to talk to the Panel (`/api/remote/*`).
+//!
+//! The daemon authenticates with `Authorization: Bearer <token_id>.<token>`
+//! (the reverse direction uses the bare node token). Requests are retried on
+//! transport errors, 5xx and 429, except SFTP authentication.
 
 mod types;
 
@@ -14,18 +18,26 @@ use serde::de::DeserializeOwned;
 
 use crate::config;
 
+/// `--ignore-certificate-errors`, set once at startup. Unset means `false`.
 static INSECURE: OnceLock<bool> = OnceLock::new();
 
 /// Must be called once at startup when `--ignore-certificate-errors` is set.
+/// Later calls are ignored.
 pub fn set_insecure(v: bool) {
     let _ = INSECURE.set(v);
 }
 
+/// Whether invalid TLS certificates are accepted on outgoing connections
+/// (Panel, other nodes, S3, remote downloads; ACME excepted).
 pub fn insecure() -> bool {
     INSECURE.get().copied().unwrap_or(false)
 }
 
 /// Builds a generic HTTP client honouring the TLS settings of the daemon.
+///
+/// `timeout` bounds each whole request; `None` leaves it unbounded, for
+/// streams that can last hours (transfers, S3 uploads). The user agent carries
+/// the node `token_id` so Panel administrators can tell nodes apart.
 pub fn http_client(timeout: Option<Duration>) -> Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .user_agent(format!("Photon Daemon/v{} (id:{})", crate::VERSION, config::get().token_id))
@@ -44,6 +56,9 @@ pub fn http_client(timeout: Option<Duration>) -> Result<reqwest::Client> {
 /// Error returned by the Panel.
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteError {
+    /// Non success answer. `code` and `detail` come from the first entry of
+    /// the Panel's `{"errors": [...]}` body when there is one; otherwise `code`
+    /// is empty and `detail` holds the start of the body.
     #[error("panel responded with HTTP {status}: {detail}")]
     Http { status: StatusCode, code: String, detail: String },
     #[error("unable to reach the panel: {0}")]
@@ -74,15 +89,19 @@ impl RemoteError {
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    /// Retries after the first attempt (so at most `retries + 1` requests).
     retries: u32,
 }
 
 impl Client {
+    /// The request timeout is `remote_query.timeout` seconds (at least 5),
+    /// fixed when the client is built.
     pub fn new() -> Result<Self> {
         let timeout = config::get().remote_query.timeout.max(5);
         Ok(Self { http: http_client(Some(Duration::from_secs(timeout)))?, retries: 3 })
     }
 
+    /// Underlying HTTP client, which carries the Panel request timeout.
     pub fn http(&self) -> &reqwest::Client {
         &self.http
     }
@@ -91,6 +110,10 @@ impl Client {
         format!("{}/api/remote{}", config::get().remote, path)
     }
 
+    /// Sends a request, retrying 5xx and 429 answers (honouring `Retry-After`)
+    /// and connection, timeout and request errors with exponential backoff.
+    /// POST requests are retried too: after a timeout, the Panel may receive
+    /// the same report twice.
     async fn send<B: Serialize + ?Sized>(
         &self,
         method: Method,
@@ -102,7 +125,11 @@ impl Client {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
+            // Read on every attempt: a token updated through `POST /api/update`
+            // applies to the retries too.
             let cfg = config::get();
+            // A JSON `Accept` makes the Panel answer errors as JSON rather than
+            // with HTML pages or redirects.
             let mut req = self
                 .http
                 .request(method.clone(), &url)
@@ -132,6 +159,7 @@ impl Client {
                     }
                     return Err(parse_error(r).await);
                 }
+                // Body decoding and redirect errors are not retried.
                 Err(e) => {
                     if (e.is_connect() || e.is_timeout() || e.is_request()) && attempt <= self.retries {
                         tracing::warn!(method = %method, url = %url, error = %e, attempt, "unable to reach panel, retrying");
@@ -155,6 +183,10 @@ impl Client {
     }
 
     /// Fetches every server assigned to this node, `per_page` at a time.
+    ///
+    /// The first page gives `meta.last_page`; the other pages are fetched
+    /// concurrently and reassembled in page order. A single failed page fails
+    /// the whole call, so a partial list is never returned.
     pub async fn get_servers(&self, per_page: u32) -> Result<Vec<RawServerData>, RemoteError> {
         let first: Paginated<RawServerData> =
             self.get_json("/servers", &[("page", "1".into()), ("per_page", per_page.to_string())]).await?;
@@ -189,12 +221,17 @@ impl Client {
     }
 
     /// Resets the state of every server stuck in "installing" or "restoring".
+    /// Called at boot: operations interrupted by a restart never report their
+    /// result.
     pub async fn reset_servers_state(&self) -> Result<(), RemoteError> {
         self.post("/servers/reset", &serde_json::json!({})).await.map(|_| ())
     }
 
+    /// Definition of one server. A 404 means the Panel does not know it (or it
+    /// is not assigned to this node).
     pub async fn get_server_configuration(&self, uuid: &str) -> Result<RawServerData, RemoteError> {
         let mut raw: RawServerData = self.get_json(&format!("/servers/{uuid}"), &[]).await?;
+        // The single server endpoint may omit the UUID.
         if raw.uuid.is_empty() {
             raw.uuid = uuid.to_string();
         }
@@ -205,6 +242,8 @@ impl Client {
         self.get_json(&format!("/servers/{uuid}/install"), &[]).await
     }
 
+    /// Reports the end of an installation; `reinstall` tells the Panel which
+    /// kind it was.
     pub async fn set_installation_status(
         &self,
         uuid: &str,
@@ -219,18 +258,26 @@ impl Client {
         .map(|_| ())
     }
 
+    /// Reports whether the transfer archive of a server was created
+    /// (`/servers/{uuid}/archive`). The streaming transfers of this daemon
+    /// create no separate archive and do not call it.
     pub async fn set_archive_status(&self, uuid: &str, successful: bool) -> Result<(), RemoteError> {
         self.post(&format!("/servers/{uuid}/archive"), &serde_json::json!({ "successful": successful }))
             .await
             .map(|_| ())
     }
 
+    /// Reports the outcome of a transfer (`/transfer/success` or
+    /// `/transfer/failure`). Success is reported by the destination node only.
     pub async fn set_transfer_status(&self, uuid: &str, successful: bool) -> Result<(), RemoteError> {
         let state = if successful { "success" } else { "failure" };
         self.post(&format!("/servers/{uuid}/transfer/{state}"), &serde_json::json!({})).await.map(|_| ())
     }
 
     /// Validates SFTP credentials against the Panel.
+    ///
+    /// The Panel answers 403 for wrong credentials and 422 for malformed ones
+    /// (401 is treated the same); 429 means it is throttling login attempts.
     pub async fn validate_sftp_credentials(&self, req: &SftpAuthRequest) -> Result<SftpAuthResponse, SftpAuthError> {
         let r = match self.http_once(Method::POST, "/sftp/auth", req).await {
             Ok(r) => r,
@@ -254,6 +301,10 @@ impl Client {
     }
 
     /// Single attempt request without retries (authentication must not be retried).
+    ///
+    /// A retry would count as another failed attempt against the Panel's login
+    /// throttle and keep the SSH client waiting. Error statuses are returned
+    /// as responses for the caller to interpret.
     async fn http_once<B: Serialize + ?Sized>(
         &self,
         method: Method,
@@ -271,6 +322,8 @@ impl Client {
             .await?)
     }
 
+    /// Asks the Panel for presigned S3 multipart upload URLs for an archive of
+    /// `size` bytes.
     pub async fn get_backup_remote_upload_urls(
         &self,
         backup: &str,
@@ -279,35 +332,44 @@ impl Client {
         self.get_json(&format!("/backups/{backup}"), &[("size", size.to_string())]).await
     }
 
+    /// Reports the end of a backup, successful or not.
     pub async fn set_backup_status(&self, backup: &str, data: &BackupRequest) -> Result<(), RemoteError> {
         self.post(&format!("/backups/{backup}"), data).await.map(|_| ())
     }
 
+    /// Reports the end of a backup restoration.
     pub async fn send_restoration_status(&self, backup: &str, successful: bool) -> Result<(), RemoteError> {
         self.post(&format!("/backups/{backup}/restore"), &serde_json::json!({ "successful": successful }))
             .await
             .map(|_| ())
     }
 
+    /// Sends a batch of activity entries as `{"data": [...]}`.
     pub async fn send_activity_logs(&self, data: &[crate::activity::Activity]) -> Result<(), RemoteError> {
         self.post("/activity", &serde_json::json!({ "data": data })).await.map(|_| ())
     }
 }
 
+/// Outcome of a refused SFTP authentication.
 #[derive(Debug, thiserror::Error)]
 pub enum SftpAuthError {
     #[error("invalid credentials")]
     InvalidCredentials,
     #[error("too many authentication attempts")]
     RateLimited,
+    /// The Panel could not be reached or answered unexpectedly.
     #[error(transparent)]
     Remote(RemoteError),
 }
 
+/// Delay before retry number `attempt` (1-based): 1 s, 2 s, 4 s..., capped at
+/// 32 s.
 fn backoff(attempt: u32) -> Duration {
     Duration::from_millis(500u64.saturating_mul(1 << attempt.min(6)))
 }
 
+/// `Retry-After` in its delay-seconds form, capped at 30 s. The HTTP-date form
+/// is ignored (the caller falls back to `backoff`).
 fn retry_after(r: &reqwest::Response) -> Option<Duration> {
     r.headers()
         .get(reqwest::header::RETRY_AFTER)?
@@ -318,6 +380,8 @@ fn retry_after(r: &reqwest::Response) -> Option<Duration> {
         .map(|s| Duration::from_secs(s.min(30)))
 }
 
+/// Builds an `Http` error from a non success response, keeping at most 256
+/// characters of a body that is not a Panel error document.
 async fn parse_error(r: reqwest::Response) -> RemoteError {
     let status = r.status();
     let body = r.bytes().await.unwrap_or_default();

@@ -4,6 +4,10 @@
 //! websockets, downloads, uploads and transfers. Only HS256 is accepted; the
 //! `alg` header is always checked so that `none`/asymmetric confusion attacks
 //! are impossible.
+//!
+//! `exp`, `nbf` and `iat` are optional here: a token without `exp` never
+//! expires. Rules specific to a token kind (scope, single use, boot time,
+//! revocation) are enforced by the callers.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -20,6 +24,8 @@ type HmacSha256 = Hmac<Sha256>;
 /// Allowed clock skew between the Panel and the node, in seconds.
 const LEEWAY: i64 = 10;
 
+/// Token rejection reason. Messages are sent back to clients; none reveals
+/// anything about the secret.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum JwtError {
     #[error("malformed token")]
@@ -38,6 +44,8 @@ pub enum JwtError {
     AlreadyUsed,
 }
 
+/// Registered claims (RFC 7519), decoded alongside the application claims.
+/// Times are unix seconds.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RegisteredClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,13 +76,19 @@ pub fn decode<T: DeserializeOwned>(token: &str, secret: &[u8]) -> Result<(Regist
     let (Some(h), Some(p), Some(s), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return Err(JwtError::Malformed);
     };
+    // Padding is tolerated, although JWTs normally omit it.
     let b64 = |s: &str| URL_SAFE_NO_PAD.decode(s.trim_end_matches('=')).map_err(|_| JwtError::Malformed);
 
+    // The header is read before the signature is checked, only to refuse any
+    // other algorithm.
     let header: Header = serde_json::from_slice(&b64(h)?).map_err(|_| JwtError::Malformed)?;
     if header.alg != "HS256" {
         return Err(JwtError::UnsupportedAlgorithm(header.alg));
     }
 
+    // The MAC covers the encoded header and payload exactly as received, and
+    // `verify_slice` compares in constant time. Nothing in the payload is
+    // trusted before this check.
     let sig = b64(s)?;
     let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| JwtError::InvalidSignature)?;
     mac.update(h.as_bytes());
@@ -115,6 +129,8 @@ pub fn encode<T: Serialize>(claims: &T, secret: &[u8]) -> String {
     format!("{header}.{payload}.{sig}")
 }
 
+/// Consumed `unique_id`s with the expiry of their token (unix seconds). In
+/// memory only, hence the boot time check on download tokens.
 fn used_store() -> &'static Mutex<HashMap<String, i64>> {
     static STORE: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -122,12 +138,18 @@ fn used_store() -> &'static Mutex<HashMap<String, i64>> {
 
 /// Marks a single use token identifier as consumed. Returns
 /// `Err(AlreadyUsed)` if it was already seen.
+///
+/// An empty identifier is not tracked: such a token can be replayed until it
+/// expires. An identifier is remembered as long as its token can still pass
+/// `decode` (until `exp + LEEWAY`), or one hour when the token has no `exp`.
 pub fn consume_unique_id(unique_id: &str, expires_at: Option<i64>) -> Result<(), JwtError> {
     if unique_id.is_empty() {
         return Ok(());
     }
     let now = chrono::Utc::now().timestamp();
     let mut store = used_store().lock().expect("token store poisoned");
+    // Expired identifiers are only pruned once the store passes 1024 entries;
+    // the store is not capped beyond that.
     if store.len() > 1024 {
         store.retain(|_, exp| *exp + LEEWAY >= now);
     }

@@ -1,4 +1,9 @@
 //! Token authenticated downloads/uploads used directly by browsers.
+//!
+//! The Panel gives the browser a URL whose `token` query parameter is a JWT
+//! signed with the node token, so file contents never go through the Panel.
+//! A download token is bound to one server and one file or backup, and is
+//! single use (`unique_id`).
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -21,6 +26,10 @@ use crate::jwt;
 use crate::server::backup;
 
 /// Returns true when the (optional) `scope` claim contains `expected`.
+///
+/// `scope` is a space separated list. A token without the claim passes, for
+/// Panels that do not issue scopes; callers that must tell token kinds apart
+/// anyway check the shape of the claims (see `UploadToken::grants_upload`).
 pub fn has_scope(scope: &Option<String>, expected: &str) -> bool {
     scope.as_deref().is_none_or(|s| s.split(' ').any(|x| x == expected))
 }
@@ -35,26 +44,36 @@ fn decode<T: DeserializeOwned>(q: &HashMap<String, String>) -> Result<(jwt::Regi
         .map_err(|e| ApiError::forbidden(format!("The provided token is not valid: {e}.")))
 }
 
+/// Claims of a backup download token.
 #[derive(Deserialize)]
 struct BackupToken {
     server_uuid: String,
     backup_uuid: String,
+    /// Single use identifier. A token without one can be replayed until it
+    /// expires.
     #[serde(default)]
     unique_id: String,
     #[serde(default)]
     scope: Option<String>,
 }
 
+/// Claims of a file download token. `file_path` is resolved inside the server
+/// sandbox like any other path.
 #[derive(Deserialize)]
 struct FileToken {
     server_uuid: String,
     file_path: String,
+    /// Single use identifier. A token without one can be replayed until it
+    /// expires.
     #[serde(default)]
     unique_id: String,
     #[serde(default)]
     scope: Option<String>,
 }
 
+/// Claims of an upload token. Unlike download tokens, no `unique_id` is
+/// consumed and `iat` is not checked against the boot time: an upload token
+/// can be reused until it expires.
 #[derive(Deserialize)]
 struct UploadToken {
     server_uuid: String,
@@ -90,6 +109,10 @@ fn check_boot(reg: &jwt::RegisteredClaims) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// `Content-Disposition: attachment` with an ASCII only file name: quotes,
+/// backslashes and anything outside visible ASCII (spaces included) become
+/// `_`. Unlike `files::content_disposition`, no `filename*` carries the exact
+/// UTF-8 name.
 fn attachment(name: &str) -> HeaderValue {
     let ascii: String =
         name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' { c } else { '_' }).collect();
@@ -97,6 +120,10 @@ fn attachment(name: &str) -> HeaderValue {
         .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
 }
 
+/// `GET /download/backup?token=`: streams a local backup archive.
+///
+/// `HEAD` requests are routed here as well (axum runs the `GET` handler and
+/// drops the body), so they consume the token too.
 pub async fn get_backup(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
@@ -106,6 +133,8 @@ pub async fn get_backup(
         return Err(ApiError::forbidden("The provided token does not grant access to backups."));
     }
     check_boot(&reg)?;
+    // Consumed before any lookup: a request that fails afterwards still uses
+    // up the token.
     jwt::consume_unique_id(&t.unique_id, reg.exp).map_err(|e| ApiError::forbidden(e.to_string()))?;
     if state.manager.get(&t.server_uuid).is_none() {
         return Err(ApiError::not_found("The requested resource does not exist on this instance."));
@@ -128,6 +157,8 @@ pub async fn get_backup(
     Ok(res)
 }
 
+/// `GET /download/file?token=`: streams a file of a server. Same token rules
+/// as `get_backup`, `HEAD` included.
 pub async fn get_file(State(state): State<AppState>, Query(q): Query<HashMap<String, String>>) -> ApiResult<Response> {
     let (reg, t): (_, FileToken) = decode(&q)?;
     if !has_scope(&t.scope, "file-download") {
@@ -148,7 +179,9 @@ pub async fn get_file(State(state): State<AppState>, Query(q): Query<HashMap<Str
     Ok(res)
 }
 
-/// Fails reads once more than `limit` bytes went through.
+/// Fails the read that takes the total past `remaining` bytes (the limit is
+/// set at construction and counted down). `post_upload` recognises the error
+/// by its message.
 struct Limited<R> {
     inner: R,
     remaining: u64,
@@ -167,6 +200,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for Limited<R> {
     }
 }
 
+/// `POST /upload/file?token=&directory=`: multipart upload. Every `files` part
+/// is written to `directory`; other parts and parts without a file name are
+/// skipped. Each file is limited to `api.upload_limit` MiB and the disk quota
+/// is checked before each one. Files written before a failure are kept.
 pub async fn post_upload(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
@@ -184,6 +221,7 @@ pub async fn post_upload(
         return Err(ApiError::bad_request("The server is suspended."));
     }
     let directory = q.get("directory").cloned().unwrap_or_else(|| "/".into());
+    // `upload_limit` is in MiB; 0 means 1 MiB, not unlimited.
     let limit = config::get().api.upload_limit.max(1) * 1024 * 1024;
     let mut count = 0;
     while let Some(field) = multipart.next_field().await.map_err(|e| ApiError::bad_request(e.to_string()))? {

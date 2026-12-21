@@ -23,17 +23,24 @@ use crate::remote;
 const MAX_PENDING: usize = 50_000;
 /// Maximum number of files listed in a single aggregated SFTP entry.
 const MAX_FILES_PER_ENTRY: usize = 500;
-/// Window during which identical SFTP events are merged together.
+/// Window during which identical SFTP events are merged together, counted from
+/// the first event of the entry (seconds).
 const AGGREGATION_WINDOW_SECS: i64 = 60;
 
+/// One activity entry, in the format the Panel expects in `/api/remote/activity`
+/// (also the line format of the persisted file).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Activity {
     /// UUID of the user who performed the action (none for system actions).
     pub user: Option<String>,
+    /// UUID of the server.
     pub server: String,
+    /// Panel event name, e.g. `server:sftp.write` or `server:power.start`.
     pub event: String,
+    /// Free form details; SFTP entries list the affected paths in `files`.
     #[serde(default)]
     pub metadata: serde_json::Value,
+    /// Client address, empty when unknown.
     #[serde(default)]
     pub ip: String,
     pub timestamp: DateTime<Utc>,
@@ -51,6 +58,7 @@ impl Activity {
         }
     }
 
+    /// An empty user is stored as `None`.
     pub fn user(mut self, user: Option<impl Into<String>>) -> Self {
         self.user = user.map(Into::into).filter(|u: &String| !u.is_empty());
         self
@@ -69,13 +77,20 @@ impl Activity {
 
 struct Store {
     file: PathBuf,
+    /// Entries not yet accepted by the Panel, oldest first. New entries are
+    /// appended (or merged into a recent one), the oldest are dropped past
+    /// `MAX_PENDING`, and sent entries are removed from the front.
     pending: Mutex<Vec<Activity>>,
+    /// Set whenever `pending` changes; cleared by `persist` when it writes.
     dirty: AtomicBool,
 }
 
+/// Set once by `init`. Until then `record` drops entries.
 static STORE: OnceLock<Store> = OnceLock::new();
 
 /// Loads persisted entries. Must be called once at boot.
+///
+/// Later calls are ignored. Lines that do not parse are skipped.
 pub fn init(file: &Path) {
     let mut pending = Vec::new();
     if let Ok(raw) = std::fs::read_to_string(file) {
@@ -92,10 +107,13 @@ pub fn init(file: &Path) {
     let _ = STORE.set(Store { file: file.to_path_buf(), pending: Mutex::new(pending), dirty: AtomicBool::new(false) });
 }
 
-/// Records an activity entry.
+/// Records an activity entry. Only the queue is touched; persistence and
+/// delivery happen in the background task.
 pub fn record(a: Activity) {
     let Some(store) = STORE.get() else { return };
     let mut pending = store.pending.lock().expect("activity lock poisoned");
+    // Only the 16 most recent entries are candidates for aggregation, which
+    // bounds the work done under the lock.
     if a.event.starts_with("server:sftp.")
         && let Some(last) = pending.iter_mut().rev().take(16).find(|p| can_merge(p, &a))
     {
@@ -103,6 +121,7 @@ pub fn record(a: Activity) {
         store.dirty.store(true, Ordering::Relaxed);
         return;
     }
+    // Panel unreachable for a long time: drop the oldest entry.
     if pending.len() >= MAX_PENDING {
         pending.remove(0);
     }
@@ -110,6 +129,9 @@ pub fn record(a: Activity) {
     store.dirty.store(true, Ordering::Relaxed);
 }
 
+/// Same event, server, user and address, within the aggregation window, and
+/// both entries list files. The file limit is checked before merging, so an
+/// entry can end up slightly above `MAX_FILES_PER_ENTRY`.
 fn can_merge(existing: &Activity, new: &Activity) -> bool {
     existing.event == new.event
         && existing.server == new.server
@@ -120,6 +142,8 @@ fn can_merge(existing: &Activity, new: &Activity) -> bool {
         && new.metadata.get("files").is_some()
 }
 
+/// Appends the files of `new` that `existing` does not list yet. The entry
+/// keeps its original timestamp.
 fn merge_files(existing: &mut Activity, new: &Activity) {
     let Some(new_files) = new.metadata.get("files").and_then(|f| f.as_array()).cloned() else { return };
     if let Some(obj) = existing.metadata.as_object_mut() {
@@ -134,7 +158,13 @@ fn merge_files(existing: &mut Activity, new: &Activity) {
     }
 }
 
+/// Rewrites the whole file when the queue changed since the last write, through
+/// a temporary file and a rename so that readers never see a half written
+/// file. Blocking I/O. Two concurrent calls share the same temporary file, so
+/// callers must not overlap.
 fn persist(store: &Store) {
+    // Cleared before the snapshot: a change made meanwhile sets the flag again
+    // and is written by the next call.
     if !store.dirty.swap(false, Ordering::Relaxed) {
         return;
     }
@@ -149,16 +179,22 @@ fn persist(store: &Store) {
     let tmp = store.file.with_extension("jsonl.tmp");
     let res = std::fs::write(&tmp, out).and_then(|_| std::fs::rename(&tmp, &store.file));
     if let Err(e) = res {
+        // Retried at the next tick.
         store.dirty.store(true, Ordering::Relaxed);
         tracing::warn!(error = %e, file = %store.file.display(), "unable to persist activity logs");
     }
 }
 
 /// Sends pending entries to the Panel in batches.
+///
+/// Entries leave the queue only once the Panel accepted them; on failure they
+/// stay for the next interval. Only the task started by `spawn` calls this, so
+/// two flushes never overlap.
 pub async fn flush(client: &remote::Client) {
     let Some(store) = STORE.get() else { return };
     let batch_size = config::get().system.activity_send_count.max(1);
     loop {
+        // A copy: the lock is not held while the request is in flight.
         let batch: Vec<Activity> = {
             let pending = store.pending.lock().expect("activity lock poisoned");
             pending.iter().take(batch_size).cloned().collect()
@@ -168,6 +204,10 @@ pub async fn flush(client: &remote::Client) {
         }
         match client.send_activity_logs(&batch).await {
             Ok(()) => {
+                // Assumes the sent entries are still the first `n` of the
+                // queue. Files merged into one of them while the request was in
+                // flight, or an eviction of the oldest entry past
+                // `MAX_PENDING`, break that assumption.
                 let mut pending = store.pending.lock().expect("activity lock poisoned");
                 let n = batch.len().min(pending.len());
                 pending.drain(..n);
@@ -179,6 +219,7 @@ pub async fn flush(client: &remote::Client) {
                 break;
             }
         }
+        // A short batch means the queue is drained.
         if batch.len() < batch_size {
             break;
         }
@@ -187,6 +228,11 @@ pub async fn flush(client: &remote::Client) {
 }
 
 /// Spawns the background tasks persisting and delivering activity logs.
+///
+/// A single task: the file is persisted every 5 seconds (when changed) and
+/// entries are sent every `system.activity_send_interval` seconds (at least 5,
+/// read once), the first time after one full interval. On shutdown entries are
+/// persisted, not sent: they are delivered after the next boot.
 pub fn spawn(client: remote::Client, shutdown: CancellationToken) {
     tokio::spawn(async move {
         let mut persist_tick = tokio::time::interval(Duration::from_secs(5));
@@ -199,6 +245,8 @@ pub fn spawn(client: remote::Client, shutdown: CancellationToken) {
                     break;
                 }
                 _ = persist_tick.tick() => {
+                    // Blocking write without moving to the blocking pool;
+                    // requires the multi-threaded runtime.
                     if let Some(store) = STORE.get() {
                         tokio::task::block_in_place(|| persist(store));
                     }
@@ -210,6 +258,9 @@ pub fn spawn(client: remote::Client, shutdown: CancellationToken) {
 }
 
 /// Persists pending entries synchronously (used on shutdown).
+///
+/// Writes even if nothing changed. On shutdown it can run while the task of
+/// `spawn` persists in reaction to the same cancellation.
 pub fn persist_now() {
     if let Some(store) = STORE.get() {
         store.dirty.store(true, Ordering::Relaxed);

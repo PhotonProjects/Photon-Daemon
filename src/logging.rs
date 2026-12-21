@@ -20,11 +20,17 @@ pub struct LogGuard {
     _file: Option<tracing_appender::non_blocking::WorkerGuard>,
 }
 
+// ANSI styles of the console output, only used when stdout is a terminal and
+// `NO_COLOR` is unset.
 const KEY_COLOR: &str = "\x1b[38;2;178;132;255m";
 const RESET: &str = "\x1b[0m";
 const DIM: &str = "\x1b[2m";
 
 /// Builds the default filter directive.
+///
+/// A valid `PHOTON_LOG` (or else `RUST_LOG`) replaces the defaults entirely,
+/// `debug` included; an invalid one is ignored. By default dependencies only
+/// log warnings.
 fn filter(debug: bool) -> EnvFilter {
     if let Ok(env) = std::env::var("PHOTON_LOG").or_else(|_| std::env::var("RUST_LOG"))
         && let Ok(f) = EnvFilter::try_new(env)
@@ -50,7 +56,11 @@ pub fn init(debug: bool, log_dir: Option<&Path>) -> anyhow::Result<LogGuard> {
     let file_layer = match log_dir {
         Some(dir) => {
             std::fs::create_dir_all(dir)?;
+            // No rotation here: logrotate rotates the file with `copytruncate`,
+            // so the file is never reopened.
             let appender = tracing_appender::rolling::never(dir, "daemon.log");
+            // `lossy`: once 16 384 lines are waiting for the writer thread, new
+            // lines are dropped instead of blocking the logging thread.
             let (writer, g) = tracing_appender::non_blocking::NonBlockingBuilder::default()
                 .lossy(true)
                 .buffered_lines_limit(16_384)
@@ -100,6 +110,7 @@ where
 
         let mut v = FieldCollector::default();
         event.record(&mut v);
+        // `tracing` orders levels by verbosity: `<= WARN` means WARN and ERROR.
         if self.ansi && *meta.level() <= Level::WARN {
             write!(w, "\x1b[1m{}{RESET}", v.message)?;
         } else {
@@ -130,6 +141,8 @@ where
             w.write_str(" ")?;
             w.write_str(&extra)?;
         }
+        // DEBUG and TRACE lines name their module in plain output (the log
+        // file, or a console that is not a terminal).
         if *meta.level() >= Level::DEBUG
             && !self.ansi
             && let Some(module) = meta.module_path()
@@ -140,12 +153,17 @@ where
     }
 }
 
+/// Splits the `message` field of an event from its other fields. Values that
+/// are neither strings nor errors (numbers, booleans, `%`/`?` values) arrive
+/// through `record_debug`.
 #[derive(Default)]
 struct FieldCollector {
     message: String,
     fields: Vec<(&'static str, String)>,
 }
 
+/// Quotes, with Rust string escaping, values that would be ambiguous in
+/// `key=value` form (empty, whitespace, `"` or `=`).
 fn quote(s: &str) -> String {
     if s.is_empty() || s.contains(|c: char| c.is_whitespace() || c == '"' || c == '=') {
         format!("{s:?}")

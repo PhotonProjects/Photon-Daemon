@@ -1,4 +1,8 @@
 //! API error type.
+//!
+//! Errors are rendered as `{"error": "<message>"}`, the body Wings sends and the
+//! Panel shows to users. Messages of 4xx errors are meant to be read by users;
+//! the details of internal errors are only logged.
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -40,6 +44,7 @@ impl ApiError {
     }
 
     /// Internal error: the details are logged, a generic message is returned.
+    /// The error id in the message lets an administrator find the log entry.
     pub fn internal(e: impl std::fmt::Display) -> Self {
         let id = uuid::Uuid::new_v4();
         tracing::error!(error = %e, error_id = %id, "unexpected error while handling a request");
@@ -56,6 +61,8 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Filesystem errors keep their own status (404, 409, 403...); unexpected I/O
+/// errors become internal errors, whose details are logged and not returned.
 impl From<FsError> for ApiError {
     fn from(e: FsError) -> Self {
         let status = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -76,6 +83,10 @@ impl From<PowerError> for ApiError {
     }
 }
 
+/// Recognises known errors inside an `anyhow` chain (with or without added
+/// context): filesystem errors keep their status, and a 404 from the Panel
+/// (e.g. a server deleted there) is passed on as a 404. Anything else is an
+/// internal error.
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         if let Some(fs) = e.downcast_ref::<FsError>() {

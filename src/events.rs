@@ -1,4 +1,10 @@
 //! Server events (consumed by websockets) and global session revocations.
+//!
+//! Each server has a broadcast `Bus` carrying console output, state changes,
+//! stats and operation progress to its websocket sessions. Revocations go
+//! through a single process wide channel watched by every websocket and SFTP
+//! session; the denylist also keeps revoked users from reconnecting with
+//! tokens issued before the revocation.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,15 +18,22 @@ use crate::environment::ProcessState;
 /// server process.
 pub const BUS_CAPACITY: usize = 256;
 
+/// Event published on a server bus. Payloads are `Arc<str>` so broadcasting to
+/// many subscribers does not copy them.
 #[derive(Debug, Clone)]
 pub enum Event {
+    /// One console line of the game server.
     ConsoleOutput(Arc<str>),
+    /// One line of installer output.
     InstallOutput(Arc<str>),
     InstallStarted,
     InstallCompleted,
+    /// New process state.
     Status(ProcessState),
     /// Pre-serialized resource usage JSON.
     Stats(Arc<str>),
+    /// Message from the daemon itself, shown in the console (e.g. the failure
+    /// of a background power action).
     DaemonMessage(Arc<str>),
     /// Backup completion; `data` is a pre-serialized JSON object.
     BackupCompleted {
@@ -28,8 +41,13 @@ pub enum Event {
         data: Arc<str>,
     },
     BackupRestoreCompleted,
+    /// One progress line of a transfer.
     TransferLogs(Arc<str>),
+    /// Transfer state (`pending`, `processing`, `completed`, `failed`,
+    /// `cancelled`...).
     TransferStatus(Arc<str>),
+    /// The server was deleted from the node; websocket sessions forward it
+    /// and close.
     Deleted,
 }
 
@@ -43,6 +61,8 @@ pub enum EventScope {
 }
 
 impl Event {
+    /// Wire name (`event` field) expected by the Panel's console. Backup
+    /// completion carries the backup UUID in the name itself.
     pub fn name(&self) -> std::borrow::Cow<'static, str> {
         use std::borrow::Cow::*;
         match self {
@@ -61,6 +81,7 @@ impl Event {
         }
     }
 
+    /// Wire arguments (`args` field): zero or one string.
     pub fn args(&self) -> Vec<&str> {
         match self {
             Event::ConsoleOutput(s)
@@ -90,7 +111,7 @@ impl Event {
     }
 }
 
-/// Per-server publish/subscribe bus.
+/// Per-server publish/subscribe bus. Clones share the same channel.
 #[derive(Debug, Clone)]
 pub struct Bus {
     tx: broadcast::Sender<Event>,
@@ -117,6 +138,8 @@ impl Bus {
         self.tx.subscribe()
     }
 
+    /// Lets producers skip building events (console lines, stats JSON) when
+    /// no websocket is listening.
     pub fn has_subscribers(&self) -> bool {
         self.tx.receiver_count() > 0
     }
@@ -153,6 +176,8 @@ impl Revocation {
     }
 }
 
+/// Process wide revocation channel. The sender is never dropped. A receiver
+/// that falls more than 64 revocations behind misses the oldest ones.
 fn revocation_bus() -> &'static broadcast::Sender<Revocation> {
     static BUS: OnceLock<broadcast::Sender<Revocation>> = OnceLock::new();
     BUS.get_or_init(|| broadcast::channel(64).0)
@@ -162,9 +187,12 @@ fn revocation_bus() -> &'static broadcast::Sender<Revocation> {
 /// token issued to that user (for the given servers) up to now is also denied,
 /// so the client cannot simply reconnect with a token it already holds.
 pub fn revoke(r: Revocation) {
+    // Revocations without a user (server deletion or suspension, `ws/deny`)
+    // only close sessions; `ws/deny` keeps its own per-server list.
     if let Some(user) = &r.user {
         let now = now_secs();
         let mut d = denylist().lock().unwrap_or_else(|e| e.into_inner());
+        // Expired entries are only pruned here.
         d.retain(|_, t| now - *t < DENYLIST_RETENTION_SECS);
         if r.servers.is_empty() {
             d.insert(("*".to_string(), user.clone()), now);
@@ -179,6 +207,8 @@ pub fn revoke(r: Revocation) {
 /// Revocations are kept longer than the lifetime of any Panel token.
 const DENYLIST_RETENTION_SECS: f64 = 3600.0;
 
+/// Time of the last revocation (unix seconds, fractional) per (server UUID or
+/// `*` for every server, user UUID).
 fn denylist() -> &'static Mutex<HashMap<(String, String), f64>> {
     static D: OnceLock<Mutex<HashMap<(String, String), f64>>> = OnceLock::new();
     D.get_or_init(|| Mutex::new(HashMap::new()))
@@ -209,6 +239,9 @@ pub fn issued_before_boot(iat: Option<i64>) -> bool {
 
 /// Returns true when a user token for `server`, issued at `iat` (seconds),
 /// must be refused.
+///
+/// A token issued during the second of the revocation is refused too (`iat`
+/// has no fraction); tokens issued from the next second on are accepted.
 pub fn token_denied(server: &str, user: &str, iat: Option<i64>) -> bool {
     if issued_before_boot(iat) {
         return true;
@@ -226,6 +259,7 @@ pub fn token_denied(server: &str, user: &str, iat: Option<i64>) -> bool {
     }
 }
 
+/// Receives the revocations sent after this call.
 pub fn subscribe_revocations() -> broadcast::Receiver<Revocation> {
     revocation_bus().subscribe()
 }

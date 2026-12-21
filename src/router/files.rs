@@ -1,4 +1,8 @@
 //! File manager endpoints (`/api/servers/{server}/files/...`).
+//!
+//! Paths come from the Panel as given by users. They are not sanitised here:
+//! every access goes through the server filesystem, which resolves paths
+//! inside the server directory and refuses escapes (`..`, symlinks).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,13 +19,16 @@ use super::error::ApiResult;
 use super::{ApiError, AppState, ServerParam};
 use crate::server::download::DownloadRequest;
 
-/// Joins a root directory and a file name into a server path.
+/// Joins a root directory and a file name into a server path. `..` components
+/// are kept as is; the sandboxed filesystem rejects them.
 pub fn join(root: &str, file: &str) -> String {
     let root = root.trim_end_matches('/');
     let file = file.trim_start_matches('/');
     if root.is_empty() { format!("/{file}") } else { format!("{root}/{file}") }
 }
 
+/// `Content-Disposition: attachment` with an ASCII fallback in `filename` and
+/// the exact name, percent encoded, in `filename*` (RFC 6266).
 fn content_disposition(name: &str) -> HeaderValue {
     let ascii: String =
         name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' { c } else { '_' }).collect();
@@ -30,6 +37,9 @@ fn content_disposition(name: &str) -> HeaderValue {
         .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
 }
 
+/// `GET .../files/contents?file=[&download]`: streams a file. Without
+/// `download` it is served as text for the Panel's editor; `X-Mime-Type`
+/// carries the detected type in both cases.
 pub async fn get_contents(
     ServerParam(s): ServerParam,
     Query(q): Query<HashMap<String, String>>,
@@ -67,6 +77,7 @@ pub struct RenameFile {
     to: String,
 }
 
+/// Body of `PUT .../files/rename`: `from` and `to` are relative to `root`.
 #[derive(Deserialize)]
 pub struct RenameRequest {
     #[serde(default)]
@@ -75,6 +86,8 @@ pub struct RenameRequest {
     files: Vec<RenameFile>,
 }
 
+/// Applies the renames in order and stops at the first failure; earlier ones
+/// are not rolled back.
 pub async fn rename(ServerParam(s): ServerParam, Json(body): Json<RenameRequest>) -> ApiResult<Response> {
     if body.files.is_empty() {
         return Err(ApiError::unprocessable("No files to move or rename were provided."));
@@ -92,6 +105,7 @@ pub async fn rename(ServerParam(s): ServerParam, Json(body): Json<RenameRequest>
 
 #[derive(Deserialize)]
 pub struct CopyRequest {
+    /// File to duplicate; the copy is created next to it.
     location: String,
 }
 
@@ -101,6 +115,9 @@ pub async fn copy(ServerParam(s): ServerParam, Json(body): Json<CopyRequest>) ->
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// `POST .../files/write?file=`: the raw request body becomes the file content.
+/// It is streamed to disk; the route has no body size limit, only the disk
+/// quota applies.
 pub async fn write(
     ServerParam(s): ServerParam,
     Query(q): Query<HashMap<String, String>>,
@@ -140,6 +157,7 @@ pub struct FilesRequest {
     files: Vec<String>,
 }
 
+/// Deletes the files in order and stops at the first failure.
 pub async fn delete(ServerParam(s): ServerParam, Json(body): Json<FilesRequest>) -> ApiResult<Response> {
     if body.files.is_empty() {
         return Err(ApiError::unprocessable("No files were specified for deletion."));
@@ -150,6 +168,8 @@ pub async fn delete(ServerParam(s): ServerParam, Json(body): Json<FilesRequest>)
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Archives `files` (relative to `root`) into a new `archive-<date>.tar.gz` in
+/// `root` and returns its stat, which the Panel adds to the listing.
 pub async fn compress(ServerParam(s): ServerParam, Json(body): Json<FilesRequest>) -> ApiResult<Response> {
     if body.files.is_empty() {
         return Err(ApiError::unprocessable("No files were passed through to be compressed."));
@@ -175,6 +195,8 @@ pub async fn decompress(ServerParam(s): ServerParam, Json(body): Json<Decompress
 #[derive(Deserialize)]
 pub struct ChmodFile {
     file: String,
+    /// Octal string such as `"755"`. Permission bits plus setuid, setgid and
+    /// sticky (`0o7777`) are accepted, nothing above.
     mode: String,
 }
 
@@ -203,6 +225,10 @@ pub async fn chmod(ServerParam(s): ServerParam, Json(body): Json<ChmodRequest>) 
 
 /// Recursive search of files whose name contains `pattern` (or matches a
 /// simple `*` glob).
+///
+/// Case insensitive, at most 100 results and 12 directory levels; `node_modules`
+/// and `.git` are not descended into. The `name` of each result is its path
+/// relative to the server root, so entries from subdirectories can be located.
 pub async fn search(ServerParam(s): ServerParam, Query(q): Query<HashMap<String, String>>) -> ApiResult<Response> {
     let pattern = q.get("pattern").cloned().unwrap_or_default();
     if pattern.trim().len() < 2 {
@@ -210,10 +236,13 @@ pub async fn search(ServerParam(s): ServerParam, Query(q): Query<HashMap<String,
     }
     let directory = q.get("directory").cloned().unwrap_or_else(|| "/".into());
     let server = s.clone();
+    // The walk is blocking I/O and can visit many directories: keep it off the
+    // async workers.
     let found = tokio::task::spawn_blocking(move || search_blocking(&server, &directory, &pattern))
         .await
         .map_err(ApiError::internal)?;
     let mut out = Vec::with_capacity(found.len());
+    // Entries that disappeared since the walk are silently left out.
     for path in found {
         if let Ok(mut st) = s.filesystem().stat(&path).await {
             st.name = path.trim_start_matches('/').to_string();
@@ -223,6 +252,9 @@ pub async fn search(ServerParam(s): ServerParam, Query(q): Query<HashMap<String,
     Ok(Json(out).into_response())
 }
 
+/// Without `*`, a substring match. With `*`, the pattern is anchored at both
+/// ends (`*.jar` matches `server.jar`, not `server.jar.bak`) and each `*`
+/// matches any run of characters. Case folding is left to the caller.
 fn glob_match(pattern: &str, name: &str) -> bool {
     if !pattern.contains('*') {
         return name.contains(pattern);
@@ -246,6 +278,8 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     parts.last().map(|l| l.is_empty() || name.ends_with(l)).unwrap_or(true)
 }
 
+/// Depth first walk returning absolute server paths (`/dir/name`). Directories
+/// that cannot be read are skipped.
 fn search_blocking(s: &Arc<crate::server::Server>, directory: &str, pattern: &str) -> Vec<String> {
     const MAX_RESULTS: usize = 100;
     const MAX_DEPTH: usize = 12;
@@ -270,26 +304,40 @@ fn search_blocking(s: &Arc<crate::server::Server>, directory: &str, pattern: &st
     results
 }
 
+/// `GET .../files/pull`: remote downloads in progress for this server.
 pub async fn list_pulls(State(state): State<AppState>, ServerParam(s): ServerParam) -> Response {
     let downloads: Vec<_> = state.manager.downloads.for_server(s.uuid()).iter().map(|d| d.view()).collect();
     Json(serde_json::json!({ "downloads": downloads })).into_response()
 }
 
+/// Body of `POST .../files/pull`.
 #[derive(Deserialize)]
 pub struct PullRequest {
+    /// Destination directory. Panels send it as `directory` or `root`;
+    /// `directory` wins when both are set.
     #[serde(default)]
     directory: String,
     #[serde(default)]
     root: String,
     url: String,
+    /// Name of the created file. When empty, the name comes from the response
+    /// (see `use_header`) or else from the last segment of the URL.
     #[serde(default)]
     file_name: String,
+    /// Without `file_name`, takes the name from the `Content-Disposition` of
+    /// the response.
     #[serde(default)]
     use_header: bool,
+    /// Waits for the download and answers with the file stat instead of
+    /// answering 202 with an identifier at once.
     #[serde(default)]
     foreground: bool,
 }
 
+/// `POST .../files/pull`: downloads a remote URL into the server. The download
+/// manager refuses bad URLs (scheme, literal or allowlisted destinations) and
+/// too many concurrent downloads up front, answered here with 400; resolved
+/// addresses are filtered again when connecting.
 pub async fn pull(
     State(state): State<AppState>,
     ServerParam(s): ServerParam,
@@ -316,6 +364,8 @@ pub async fn pull(
             .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
         return Ok(Json(stat).into_response());
     }
+    // Background download: progress is listed by `list_pulls` and failures are
+    // reported on the server console.
     let id = download.id.clone();
     tokio::spawn(async move {
         if let Err(e) = fut.await {
@@ -326,6 +376,8 @@ pub async fn pull(
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "identifier": id }))).into_response())
 }
 
+/// `DELETE .../files/pull/{download}`. Identifiers are global, so the download
+/// must also belong to the server of the route.
 pub async fn delete_pull(
     State(state): State<AppState>,
     ServerParam(s): ServerParam,

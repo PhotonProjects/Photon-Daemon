@@ -42,6 +42,7 @@ fn rgb(c: (u8, u8, u8), s: &str, color: bool) -> String {
     if color { format!("\x1b[38;2;{};{};{}m{}\x1b[0m", c.0, c.1, c.2, s) } else { s.to_string() }
 }
 
+/// Linear interpolation between two colours, `t` from 0.0 (`a`) to 1.0 (`b`).
 fn lerp(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
@@ -52,6 +53,8 @@ pub fn render(version: &str, color: bool) -> String {
     let dim = |s: &str| if color { format!("\x1b[2m{s}\x1b[0m") } else { s.to_string() };
     let bold = |s: &str| if color { format!("\x1b[1m{s}\x1b[0m") } else { s.to_string() };
 
+    // `right[i]` is printed to the right of icon row `i`: the wordmark fills
+    // rows 2 to 7 (with a vertical gradient) and the tagline rows 9 to 11.
     let mut right: Vec<String> = vec![String::new(); ICON.len()];
     for (i, line) in WORDMARK.iter().enumerate() {
         let t = i as f32 / (WORDMARK.len() - 1) as f32;

@@ -1,4 +1,10 @@
 //! Incoming server transfers (destination node side).
+//!
+//! The source node posts a multipart body to `POST /api/transfers`: `archive`
+//! (tar.gz of the server files, extracted while it is received) and `checksum`
+//! (hex SHA-256 of the archive; `checksum_archive` is accepted too). The
+//! `Authorization` header holds a JWT the Panel signed with this node's token;
+//! its `sub` claim is the server UUID. No intermediate file is written.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,12 +24,18 @@ use crate::jwt;
 use crate::server::{Server, transfer};
 use crate::streams::ChannelReader;
 
+/// Claims of a transfer token besides the registered ones (the server UUID is
+/// `sub`).
 #[derive(Deserialize)]
 struct TransferClaims {
     #[serde(default)]
     scope: Option<String>,
 }
 
+/// `POST /api/transfers`. Once the token is accepted, the answer only comes
+/// after the whole archive is received and verified: 200 on success, 400 with
+/// the reason on failure. The source node treats any other answer than a
+/// success as a failed transfer.
 pub async fn post_incoming(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -59,6 +71,9 @@ pub async fn post_incoming(
         .map_err(ApiError::internal)?
 }
 
+/// Unregisters the transfer and reports the outcome to the Panel. Success is
+/// reported by this side only (the source node only reports failures). On
+/// failure the partially received server is deleted from this node.
 async fn finish(state: &AppState, uuid: &str, result: anyhow::Result<Arc<Server>>) -> ApiResult<Response> {
     let uuid = uuid.to_string();
     state.manager.transfers.remove(&uuid);
@@ -85,6 +100,10 @@ async fn finish(state: &AppState, uuid: &str, result: anyhow::Result<Arc<Server>
     }
 }
 
+/// Creates the server from its Panel definition, then extracts the archive
+/// while hashing it. The checksum part may come before or after the archive;
+/// both are compared once the body ends. Cancellation is checked between
+/// archive chunks.
 async fn receive(
     state: &AppState,
     uuid: &str,
@@ -101,6 +120,8 @@ async fn receive(
     while let Some(mut field) = multipart.next_field().await? {
         match field.name().unwrap_or_default() {
             "archive" => {
+                // Bounded channel: reading the upload is paced by the
+                // extraction, which runs on the blocking pool.
                 let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
                 let s = server.clone();
                 let extract = tokio::task::spawn_blocking(move || {
@@ -130,6 +151,8 @@ async fn receive(
                         }
                     }
                 }
+                // Closing the channel signals the end of the archive to the
+                // extractor.
                 drop(tx);
                 if let Some(handle) = extract.take() {
                     handle.await??;
@@ -152,13 +175,17 @@ async fn receive(
         (None, _) => anyhow::bail!("no archive was received"),
         (_, None) => anyhow::bail!("no archive checksum was received"),
     }
+    // Archive entries carry the owner ids of the source node.
     if let Err(e) = server.filesystem().chown_recursive("/").await {
         tracing::warn!(server = %uuid, error = %e, "unable to fix file ownership after transfer");
     }
+    // Refreshes the cached disk usage of the new server.
     let _ = server.filesystem().disk_usage(false).await;
     Ok(server)
 }
 
+/// `DELETE /api/transfers/{server}` (node token): cancels an incoming transfer.
+/// The receive loop stops at its next chunk and the request fails.
 pub async fn cancel_incoming(
     State(state): State<AppState>,
     Path(params): Path<HashMap<String, String>>,

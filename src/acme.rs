@@ -32,12 +32,18 @@ pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 /// Certificates are renewed when less than this fraction of their lifetime
 /// remains (one third, i.e. 30 days for a 90 days certificate).
 const RENEW_REMAINING_FRACTION: f64 = 1.0 / 3.0;
+/// How often the background task checks whether renewal is due. A failed
+/// renewal is retried at the next check.
 const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 3600);
 
+/// ACME settings, from the `--auto-tls` command line options.
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// Public DNS name of the node; also the name of the cache directory.
     pub hostname: String,
+    /// ACME directory URL. The cached account is tied to it.
     pub directory_url: String,
+    /// Contact address of the account, sent as a `mailto:` URI.
     pub email: Option<String>,
     /// Extra root certificate trusted for the ACME server (tests with Pebble).
     pub ca_root: Option<PathBuf>,
@@ -68,6 +74,10 @@ fn valid_hostname(h: &str) -> bool {
 }
 
 /// Returns a valid certificate for the hostname, obtaining one if needed.
+///
+/// Runs at boot before the API listens: when the cached certificate is missing
+/// or due for renewal, the boot waits for the order, so the challenge port must
+/// be reachable then. The cached key is only checked for existence.
 pub async fn ensure_certificate(opts: &Options) -> Result<CertPaths> {
     if !valid_hostname(&opts.hostname) {
         bail!("--tls-hostname must be a valid DNS name, got {:?}", opts.hostname);
@@ -83,6 +93,9 @@ pub async fn ensure_certificate(opts: &Options) -> Result<CertPaths> {
 }
 
 /// Renews the certificate in the background when it gets close to expiry.
+///
+/// Only the files are replaced; the API server notices the new modification
+/// times and reloads them within an hour (`router::spawn_certificate_reload`).
 pub fn spawn_renewal(opts: Options, shutdown: CancellationToken) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(CHECK_INTERVAL);
@@ -103,6 +116,9 @@ pub fn spawn_renewal(opts: Options, shutdown: CancellationToken) {
     });
 }
 
+/// True when the certificate is missing, unreadable, or past the renewal point
+/// of its lifetime. Only the first certificate of the chain (the leaf) is
+/// considered.
 fn needs_renewal(cert: &Path) -> bool {
     let Ok(pem) = std::fs::read_to_string(cert) else { return true };
     let Some((not_before, not_after)) = first_certificate_validity(&pem) else { return true };
@@ -111,6 +127,8 @@ fn needs_renewal(cert: &Path) -> bool {
     ((not_after - now) as f64) < lifetime * RENEW_REMAINING_FRACTION
 }
 
+/// Runs a complete ACME order (HTTP-01) and writes the new key and chain to
+/// `paths`. The files are only replaced once the certificate is issued.
 async fn obtain(opts: &Options, dir: &Path, paths: &CertPaths) -> Result<()> {
     tracing::info!(hostname = %opts.hostname, directory = %opts.directory_url, "requesting a TLS certificate");
     create_private_dir(dir)?;
@@ -120,9 +138,13 @@ async fn obtain(opts: &Options, dir: &Path, paths: &CertPaths) -> Result<()> {
     let identifiers = [Identifier::Dns(opts.hostname.clone())];
     let mut order = account.new_order(&NewOrder::new(&identifiers)).await.context("unable to create the ACME order")?;
 
+    // Challenge token -> key authorization, served by the HTTP-01 listener.
     let tokens: Arc<Mutex<HashMap<String, String>>> = Arc::default();
     let listener_stop = CancellationToken::new();
+    // Stops the challenge listener on every exit path, errors included.
     let _stop_on_exit = listener_stop.clone().drop_guard();
+    // An order whose authorizations are still valid from a recent order is
+    // already `Ready` and needs no challenge.
     if order.state().status == OrderStatus::Pending {
         spawn_challenge_listener(opts.http_port, tokens.clone(), listener_stop.clone()).await?;
         let mut authorizations = order.authorizations();
@@ -135,6 +157,8 @@ async fn obtain(opts: &Options, dir: &Path, paths: &CertPaths) -> Result<()> {
             }
             let mut challenge =
                 authz.challenge(ChallengeType::Http01).context("the ACME server did not offer an HTTP-01 challenge")?;
+            // Published before telling the CA the challenge is ready: it may
+            // fetch the token right away.
             tokens
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -150,6 +174,7 @@ async fn obtain(opts: &Options, dir: &Path, paths: &CertPaths) -> Result<()> {
             opts.http_port
         );
     }
+    // `finalize` generates a fresh private key and CSR for every order.
     let key_pem = order.finalize().await.context("unable to finalize the ACME order")?;
     let chain_pem = order.poll_certificate(&retry).await.context("unable to download the certificate")?;
     write_private(&paths.key, key_pem.as_bytes())?;
@@ -158,6 +183,10 @@ async fn obtain(opts: &Options, dir: &Path, paths: &CertPaths) -> Result<()> {
     Ok(())
 }
 
+/// Reuses the account stored in `account.json` while the directory URL is
+/// unchanged; switching CA (e.g. staging to production) creates a new account.
+/// The terms of service are accepted on the operator's behalf, as using
+/// `--auto-tls` implies.
 async fn load_or_create_account(opts: &Options, dir: &Path, http: ReqwestClient) -> Result<Account> {
     let file = dir.join("account.json");
     #[derive(serde::Serialize, serde::Deserialize)]
@@ -190,6 +219,9 @@ async fn load_or_create_account(opts: &Options, dir: &Path, http: ReqwestClient)
 }
 
 /// Serves HTTP-01 challenge responses until `stop` is cancelled.
+///
+/// The port is bound before returning, so a conflict fails the order at once.
+/// It listens on IPv4 only (`0.0.0.0`).
 async fn spawn_challenge_listener(
     port: u16,
     tokens: Arc<Mutex<HashMap<String, String>>>,
@@ -214,6 +246,8 @@ async fn spawn_challenge_listener(
     Ok(())
 }
 
+/// The cache directory holds private keys and account credentials: mode 0700,
+/// also enforced on an existing directory.
 fn create_private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).with_context(|| format!("unable to create {}", dir.display()))?;
@@ -234,6 +268,10 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 /// ACME HTTP transport built on the daemon's reqwest stack.
+///
+/// Certificates of the ACME server are always verified:
+/// `--ignore-certificate-errors` does not apply here, only the optional extra
+/// root (`ca_root`).
 struct ReqwestClient(reqwest::Client);
 
 impl ReqwestClient {
@@ -251,6 +289,8 @@ impl ReqwestClient {
 }
 
 impl HttpClient for ReqwestClient {
+    /// Both bodies are buffered in memory: ACME messages are small JSON
+    /// documents and PEM chains.
     fn request(
         &self,
         req: http::Request<BodyWrapper<Bytes>>,
@@ -304,6 +344,9 @@ fn first_certificate_validity(pem: &str) -> Option<(i64, i64)> {
 }
 
 /// Splits one DER element: `(tag, content, remaining input)`.
+///
+/// Single byte tags and definite lengths of up to 4 bytes only, which covers
+/// certificates. Truncated input yields `None`.
 fn der_element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let tag = *input.first()?;
     let first = *input.get(1)? as usize;
@@ -325,6 +368,10 @@ fn der_element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 /// Decodes UTCTime (0x17) / GeneralizedTime (0x18) values.
+///
+/// Only UTC (`Z`) times are accepted, as RFC 5280 requires. Two digit years
+/// 50-99 mean 19xx and 00-49 mean 20xx (RFC 5280); fractional seconds are
+/// ignored.
 fn der_time(tag: u8, v: &[u8]) -> Option<i64> {
     let s = std::str::from_utf8(v).ok()?.strip_suffix('Z')?;
     let full = match tag {
