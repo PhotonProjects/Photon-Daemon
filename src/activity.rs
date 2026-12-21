@@ -7,6 +7,7 @@
 //! user/server/event with the list of affected files) to avoid flooding the
 //! Panel when a client uploads thousands of files.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -75,12 +76,39 @@ impl Activity {
     }
 }
 
+/// A queued entry. The identifier lets `flush` remove exactly the entries the
+/// Panel accepted, whatever happened to the queue during the request.
+struct Entry {
+    id: u64,
+    /// Part of the batch being sent: no file is merged into it anymore, since
+    /// the Panel would never see them.
+    sending: bool,
+    activity: Activity,
+}
+
+#[derive(Default)]
+struct Queue {
+    entries: VecDeque<Entry>,
+    next_id: u64,
+}
+
+impl Queue {
+    fn push(&mut self, activity: Activity) {
+        // Panel unreachable for a long time: drop the oldest entry.
+        if self.entries.len() >= MAX_PENDING {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(Entry { id: self.next_id, sending: false, activity });
+        self.next_id += 1;
+    }
+}
+
 struct Store {
     file: PathBuf,
     /// Entries not yet accepted by the Panel, oldest first. New entries are
     /// appended (or merged into a recent one), the oldest are dropped past
-    /// `MAX_PENDING`, and sent entries are removed from the front.
-    pending: Mutex<Vec<Activity>>,
+    /// `MAX_PENDING`, and sent entries are removed by identifier.
+    pending: Mutex<Queue>,
     /// Set whenever `pending` changes; cleared by `persist` when it writes.
     dirty: AtomicBool,
 }
@@ -92,7 +120,7 @@ static STORE: OnceLock<Store> = OnceLock::new();
 ///
 /// Later calls are ignored. Lines that do not parse are skipped.
 pub fn init(file: &Path) {
-    let mut pending = Vec::new();
+    let mut pending = Queue::default();
     if let Ok(raw) = std::fs::read_to_string(file) {
         for line in raw.lines().filter(|l| !l.trim().is_empty()) {
             match serde_json::from_str::<Activity>(line) {
@@ -101,8 +129,8 @@ pub fn init(file: &Path) {
             }
         }
     }
-    if !pending.is_empty() {
-        tracing::info!(count = pending.len(), "loaded pending activity logs from disk");
+    if !pending.entries.is_empty() {
+        tracing::info!(count = pending.entries.len(), "loaded pending activity logs from disk");
     }
     let _ = STORE.set(Store { file: file.to_path_buf(), pending: Mutex::new(pending), dirty: AtomicBool::new(false) });
 }
@@ -115,15 +143,12 @@ pub fn record(a: Activity) {
     // Only the 16 most recent entries are candidates for aggregation, which
     // bounds the work done under the lock.
     if a.event.starts_with("server:sftp.")
-        && let Some(last) = pending.iter_mut().rev().take(16).find(|p| can_merge(p, &a))
+        && let Some(last) =
+            pending.entries.iter_mut().rev().take(16).find(|e| !e.sending && can_merge(&e.activity, &a))
     {
-        merge_files(last, &a);
+        merge_files(&mut last.activity, &a);
         store.dirty.store(true, Ordering::Relaxed);
         return;
-    }
-    // Panel unreachable for a long time: drop the oldest entry.
-    if pending.len() >= MAX_PENDING {
-        pending.remove(0);
     }
     pending.push(a);
     store.dirty.store(true, Ordering::Relaxed);
@@ -160,15 +185,19 @@ fn merge_files(existing: &mut Activity, new: &Activity) {
 
 /// Rewrites the whole file when the queue changed since the last write, through
 /// a temporary file and a rename so that readers never see a half written
-/// file. Blocking I/O. Two concurrent calls share the same temporary file, so
-/// callers must not overlap.
+/// file. Blocking I/O. Calls are serialised: they share the temporary file.
 fn persist(store: &Store) {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     // Cleared before the snapshot: a change made meanwhile sets the flag again
     // and is written by the next call.
     if !store.dirty.swap(false, Ordering::Relaxed) {
         return;
     }
-    let snapshot = store.pending.lock().expect("activity lock poisoned").clone();
+    let snapshot: Vec<Activity> = {
+        let pending = store.pending.lock().expect("activity lock poisoned");
+        pending.entries.iter().map(|e| e.activity.clone()).collect()
+    };
     let mut out = String::with_capacity(snapshot.len() * 160);
     for a in &snapshot {
         if let Ok(s) = serde_json::to_string(a) {
@@ -194,31 +223,42 @@ pub async fn flush(client: &remote::Client) {
     let Some(store) = STORE.get() else { return };
     let batch_size = config::get().system.activity_send_count.max(1);
     loop {
-        // A copy: the lock is not held while the request is in flight.
-        let batch: Vec<Activity> = {
-            let pending = store.pending.lock().expect("activity lock poisoned");
-            pending.iter().take(batch_size).cloned().collect()
+        // A copy: the lock is not held while the request is in flight. The
+        // entries are marked so that nothing is merged into them meanwhile.
+        let (ids, batch): (Vec<u64>, Vec<Activity>) = {
+            let mut pending = store.pending.lock().expect("activity lock poisoned");
+            pending
+                .entries
+                .iter_mut()
+                .take(batch_size)
+                .map(|e| {
+                    e.sending = true;
+                    (e.id, e.activity.clone())
+                })
+                .unzip()
         };
         if batch.is_empty() {
             break;
         }
-        match client.send_activity_logs(&batch).await {
+        let sent = client.send_activity_logs(&batch).await;
+        let mut pending = store.pending.lock().expect("activity lock poisoned");
+        match sent {
             Ok(()) => {
-                // Assumes the sent entries are still the first `n` of the
-                // queue. Files merged into one of them while the request was in
-                // flight, or an eviction of the oldest entry past
-                // `MAX_PENDING`, break that assumption.
-                let mut pending = store.pending.lock().expect("activity lock poisoned");
-                let n = batch.len().min(pending.len());
-                pending.drain(..n);
+                // By identifier: entries may have been evicted meanwhile. `ids`
+                // is sorted, identifiers being allocated in increasing order.
+                pending.entries.retain(|e| ids.binary_search(&e.id).is_err());
                 store.dirty.store(true, Ordering::Relaxed);
-                tracing::debug!(count = n, "sent activity logs to panel");
+                tracing::debug!(count = batch.len(), "sent activity logs to panel");
             }
             Err(e) => {
+                for entry in pending.entries.iter_mut().filter(|e| ids.binary_search(&e.id).is_ok()) {
+                    entry.sending = false;
+                }
                 tracing::warn!(error = %e, "unable to send activity logs to panel, will retry later");
                 break;
             }
         }
+        drop(pending);
         // A short batch means the queue is drained.
         if batch.len() < batch_size {
             break;
@@ -259,8 +299,7 @@ pub fn spawn(client: remote::Client, shutdown: CancellationToken) {
 
 /// Persists pending entries synchronously (used on shutdown).
 ///
-/// Writes even if nothing changed. On shutdown it can run while the task of
-/// `spawn` persists in reaction to the same cancellation.
+/// Writes even if nothing changed.
 pub fn persist_now() {
     if let Some(store) = STORE.get() {
         store.dirty.store(true, Ordering::Relaxed);
@@ -287,5 +326,16 @@ mod tests {
         merge_files(&mut a, &b2);
         assert_eq!(a.metadata["files"], serde_json::json!(["a.txt", "b.txt"]));
         assert!(!can_merge(&a, &b)); // different ip
+    }
+
+    #[test]
+    fn queue_bounded() {
+        let mut q = Queue::default();
+        for i in 0..MAX_PENDING + 2 {
+            q.push(Activity::new(format!("s{i}"), "server:power.start"));
+        }
+        assert_eq!(q.entries.len(), MAX_PENDING);
+        assert_eq!(q.entries.front().unwrap().activity.server, "s2");
+        assert_eq!(q.entries.back().unwrap().id, (MAX_PENDING + 1) as u64);
     }
 }
