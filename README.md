@@ -47,13 +47,14 @@ ligne de Wings n'a été reprise.
 | Console | Attache TTY. Throttling anti-flood configurable. Historique via `docker logs`. Envoi de commandes par l'API ou le websocket. |
 | Statistiques | Lecture native des cgroups v2 (`memory.current`, `cpu.stat`, `/proc/<pid>/net/dev`), bien moins coûteuse que le flux `docker stats`. Bascule automatique sur l'API Docker si besoin. Calcul périodique de l'espace disque. |
 | Fichiers | Listage, lecture, écriture, renommage, copie, création de dossiers, suppression, chmod, recherche, compression et décompression (tar, tar.gz, tar.bz2, tar.xz, tar.zst, zip, gz, bz2, xz, zst, lzip), téléchargement distant (pull) avec suivi de progression. Upload multipart et téléchargement par jeton signé. |
-| Sauvegardes | Adaptateur local (`wings`) et S3 (upload multipart en streaming). Somme de contrôle SHA-1. Fichiers ignorés via la requête, `.photonignore` ou `.pteroignore`. Restauration avec ou sans purge. Limite de débit configurable. |
+| Sauvegardes | Adaptateur local (`wings`) et S3 (upload multipart en streaming). Somme de contrôle SHA-1. Fichiers ignorés via la requête, `.photonignore` ou `.pteroignore`. Restauration avec ou sans purge, y compris depuis la sauvegarde d'un autre serveur (`source_server`). Archives locales rangées par serveur (`<backup_directory>/<serveur>/<sauvegarde>.tar.gz`), l'ancien format à plat étant migré à la volée. Limite de débit configurable. |
 | Transferts | Transfert de serveur entre nœuds en streaming (tar.gz + SHA-256), sans fichier intermédiaire. Annulation possible des deux côtés. |
 | Configs d'egg | Réécriture des fichiers de configuration au démarrage : `properties`, `ini`, `yaml`, `json`, `xml`, `file`. Les placeholders sont supportés (`{{server.build.default.port}}`, `{{env.X}}`, `{{config.docker.interface}}`, …), ainsi que les wildcards et les conditions `if_value`. |
-| WebSocket | Authentification JWT, permissions granulaires, logs, stats, commandes, alimentation, événements d'installation, de sauvegarde et de transfert. Expiration du jeton signalée au client, révocation instantanée (`/api/deauthorize-user`, liste de `jti` refusés), limite de connexions par serveur, rate limiting. |
+| WebSocket | Authentification JWT, permissions granulaires, logs, stats, commandes, alimentation, événements d'installation, de sauvegarde et de transfert. Expiration du jeton signalée au client. Révocation instantanée (`/api/deauthorize-user`, `ws/deny`) : les jetons déjà émis ne permettent plus de se reconnecter. Limite de connexions par serveur, rate limiting. |
 | SFTP | Serveur SSH/SFTP intégré (russh). Authentification par mot de passe ou clé publique, déléguée au Panel. Permissions `file.*` appliquées, mode lecture seule, quotas, denylist, limites de connexions par IP et par utilisateur. Clé d'hôte Ed25519 générée automatiquement. |
 | Activité | Journal d'activité (console, alimentation, SFTP…) persisté sur disque et envoyé par lots au Panel. Les événements SFTP sont agrégés. |
-| Système | Création de l'utilisateur système, réseau Docker dédié (IPv4/IPv6), fichiers `passwd`/`group` et `machine-id` pour les conteneurs, logrotate, fuseau horaire, mode rootless, notification systemd (`Type=notify`), rechargement à chaud des certificats TLS. |
+| TLS | HTTPS avec certificats fournis (rechargés à chaud) ou automatiques via ACME / Let's Encrypt (`--auto-tls`), avec renouvellement en arrière-plan. |
+| Système | Création de l'utilisateur système, réseau Docker dédié (IPv4/IPv6), fichiers `passwd`/`group` et `machine-id` pour les conteneurs, logrotate, fuseau horaire, mode rootless, notification systemd (`Type=notify`), négociation de la version de l'API Docker. |
 
 ## Installation
 
@@ -85,6 +86,19 @@ sudo photon-daemon configure --panel-url https://panel.example.com --token <clé
 Vous pouvez aussi copier le `config.yml` fourni par le Panel dans
 `/etc/photon/config.yml`.
 
+### TLS automatique
+
+```bash
+sudo photon-daemon --auto-tls --tls-hostname node.example.com [--acme-email admin@example.com]
+```
+
+Le port 80 doit être joignable depuis Internet pendant l'émission et le
+renouvellement : un écouteur HTTP temporaire répond au challenge HTTP-01, puis
+s'arrête. Le certificat est mis en cache dans `<root_directory>/.tls/<hôte>/`
+et renouvelé quand il lui reste moins d'un tiers de sa durée de vie.
+`--acme-directory` permet d'utiliser une autre autorité ACME, par exemple
+l'environnement de staging de Let's Encrypt.
+
 ### Service systemd
 
 ```bash
@@ -111,6 +125,10 @@ Options globales :
   -c, --config <FICHIER>         Fichier de configuration [défaut : /etc/photon/config.yml] [env : PHOTON_CONFIG]
   -d, --debug                    Logs de debug [env : PHOTON_DEBUG]
       --ignore-certificate-errors  Accepte les certificats TLS invalides du Panel
+      --auto-tls                 Certificat TLS automatique (ACME) [env : PHOTON_AUTO_TLS]
+      --tls-hostname <HÔTE>      Nom d'hôte public du nœud, pour --auto-tls
+      --acme-email <EMAIL>       Contact du compte ACME
+      --acme-directory <URL>     Annuaire ACME [défaut : Let's Encrypt]
 ```
 
 Exemples :
@@ -168,6 +186,7 @@ Options supplémentaires :
 | `api.trusted_proxies` | Proxys dont l'en-tête `X-Forwarded-For` est pris en compte. |
 | `docker.native_stats` | Lit les cgroups directement (par défaut `true`). |
 | `system.backups.restore_host_allowlist` | Hôtes autorisés pour la restauration S3. |
+| `system.backups.remove_backups_on_server_delete` | Supprime les sauvegardes locales avec le serveur, sauf si le Panel passe `?keep_backups=true` (défaut `false`). |
 | `system.sftp.max_connections_per_user` | Sessions SFTP simultanées par utilisateur. |
 | `system.sftp.max_authenticating_connections_per_ip` | Connexions non authentifiées par IP (défaut 10). |
 
@@ -177,24 +196,32 @@ Les routes sont celles attendues par le Panel :
 
 - Système et nœud : `GET /api/system` (`?v=2` pour la version détaillée),
   `/api/system/utilization`, `/api/system/ips`, `/api/system/docker/disk`,
-  `DELETE /api/system/docker/image/prune`, `POST /api/update`,
-  `GET|POST /api/servers`, `POST /api/deauthorize-user`.
-- Serveur (`/api/servers/{uuid}`) : `GET`, `DELETE`, `logs`, `power`,
-  `commands`, `install`, `reinstall`, `sync`, `ws/deny`, `ws` (websocket).
+  `DELETE /api/system/docker/image/prune`, `GET /api/diagnostics`,
+  `POST /api/update`, `GET|POST /api/servers`, `POST /api/deauthorize-user`.
+- Serveur (`/api/servers/{uuid}`) : `GET`, `DELETE` (`?keep_backups=`),
+  `logs`, `install-logs`, `power`, `commands`, `install`, `reinstall`, `sync`,
+  `ws/deny`, `ws` (websocket).
 - Transferts : `POST|DELETE /api/servers/{uuid}/transfer`,
   `POST /api/transfers` (réception), `DELETE /api/transfers/{uuid}`.
 - Sauvegardes : `POST /api/servers/{uuid}/backup`,
   `POST /api/servers/{uuid}/backup/{backup}/restore`,
-  `DELETE /api/servers/{uuid}/backup/{backup}`.
+  `DELETE /api/servers/{uuid}/backup/{backup}`,
+  `DELETE /api/servers/{uuid}/deleteAllBackups`,
+  `DELETE /api/backups/{serveur}/{backup}` (sauvegarde conservée après
+  suppression du serveur).
 - Fichiers (`/api/servers/{uuid}/files/…`) : `contents`, `list-directory`,
   `rename`, `copy`, `write`, `create-directory`, `delete`, `compress`,
   `decompress`, `chmod`, `search`, `pull` (GET/POST/DELETE).
-- Accès par jeton signé : `GET /download/backup`, `GET /download/file`,
-  `POST /upload/file`.
+- Accès par jeton signé : `GET|HEAD /download/backup`,
+  `GET|HEAD /download/file`, `POST /upload/file`.
+
+Les routes ajoutées par Pelican (diagnostics, journaux d'installation,
+gestion des sauvegardes conservées) sont incluses.
 
 Toutes les routes `/api/*`, sauf le websocket et la réception de transfert,
-exigent `Authorization: Bearer <token_id>.<token>`. La comparaison du jeton se
-fait en temps constant.
+exigent `Authorization: Bearer <token>` (le jeton du nœud). La comparaison se
+fait en temps constant. Dans l'autre sens, le démon s'authentifie auprès du
+Panel avec `Bearer <token_id>.<token>`.
 
 ## Sécurité
 
@@ -206,7 +233,11 @@ fait en temps constant.
   (loopback, privées, link-local, metadata cloud…) et à chaque redirection.
 - **JWT** : HS256 uniquement, `exp`/`nbf` vérifiés, `unique_id` à usage
   unique pour les téléchargements, `scope` vérifié s'il est présent, `jti`
-  révocables.
+  révocables. Après `/api/deauthorize-user`, tous les jetons émis jusque-là
+  pour l'utilisateur sont refusés. Les jetons émis avant le démarrage du
+  démon sont refusés, car les révocations ne survivent pas à un redémarrage.
+- **Configuration des eggs** : les placeholders `{{config.*}}` n'exposent
+  jamais le jeton du nœud, les identifiants de registre ni la clé TLS.
 - **Conteneurs** : `no-new-privileges`, capacités réduites, limite de PIDs,
   `/tmp` en tmpfs, utilisateur non root, montages restreints à
   `allowed_mounts`.
@@ -228,15 +259,25 @@ fait en temps constant.
   intermédiaire sur disque ni en mémoire.
 - TLS rustls/ring, sans OpenSSL.
 
-Mesures sur Debian 13, Docker 26, binaire release de 16,4 Mo :
+### Comparaison avec Wings
 
-| Situation | RSS | dont mémoire anonyme |
-|---|---|---|
-| Au repos, aucun serveur | ~15 Mo | ~2 Mo |
-| Après toute la suite de bout en bout | ~17 Mo | — |
+Mesures prises avec `tests/e2e/bench.py`, sur la même machine (Debian 13,
+Docker 26, 10 threads), le même faux Panel et la même charge. Charge : 5
+serveurs qui écrivent chacun 10 lignes de console par seconde, et 2 clients
+websocket par serveur (~108 messages/s diffusés). Wings a été compilé depuis
+ses sources, uniquement pour cette mesure.
 
-Le reste de la RSS correspond aux pages du binaire, partagées et récupérables
-par le noyau.
+| | Photon Daemon | Wings | Écart |
+|---|---|---|---|
+| Taille du binaire | 16,5 Mo | 35,6 Mo | −54 % |
+| RSS au repos | 15,8 Mo | 31,1 Mo | −49 % |
+| CPU au repos | 0,00 % | 0,02 % | |
+| RSS en charge | 18,4 Mo | 44,0 Mo | −58 % |
+| CPU en charge | 1,97 % | 3,27 % | −40 % |
+
+Au repos, environ 13 Mo de la RSS de Photon sont des pages du binaire,
+partagées et récupérables par le noyau. La mémoire anonyme ne fait qu'environ
+2 Mo.
 
 ## Développement et tests
 
