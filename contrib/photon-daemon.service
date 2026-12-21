@@ -1,0 +1,23 @@
+[Unit]
+Description=Photon Daemon (game server node)
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+WorkingDirectory=/etc/photon
+ExecStart=/usr/local/bin/photon-daemon
+Restart=on-failure
+RestartSec=5s
+StartLimitInterval=180
+StartLimitBurst=30
+LimitNOFILE=1048576
+TimeoutStopSec=120
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target
