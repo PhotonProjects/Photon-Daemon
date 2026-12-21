@@ -7,20 +7,31 @@ use rustix::fs::{self as rfs, AtFlags, FileType, Statx, StatxFlags};
 use rustix::io::Errno;
 use serde::Serialize;
 
-/// JSON representation of a file used by the file manager.
+/// JSON representation of a file used by the file manager. Field names are
+/// part of the Panel protocol.
 #[derive(Debug, Clone, Serialize)]
 pub struct FileStat {
+    /// Entry name (lossy UTF-8), or `/` for the server root.
     pub name: String,
+    /// Birth time when the filesystem reports it, change time otherwise.
     pub created: DateTime<Utc>,
     pub modified: DateTime<Utc>,
     /// `ls -l` style mode string, e.g. `-rw-r--r--`.
     pub mode: String,
     /// Octal permission bits, e.g. `644`.
     pub mode_bits: String,
+    /// Size in bytes of the entry itself (for a symlink, the length of its
+    /// target path).
     pub size: u64,
+    /// Whether the entry is a directory. For a symlink, whether its target
+    /// (resolved inside the root) is one: `false` when the link is dangling
+    /// or points outside the root.
     pub directory: bool,
+    /// Same as `directory`, for regular files.
     pub file: bool,
     pub symlink: bool,
+    /// MIME type used by the Panel to decide how to open the file (see the
+    /// `mime` module); `inode/*` types for directories and special files.
     pub mime: String,
 }
 
@@ -45,6 +56,8 @@ impl FileStat {
     }
 }
 
+/// Converts `(seconds, nanoseconds)` since the Unix epoch; out of range
+/// values become the epoch.
 fn timestamp((secs, nanos): (i64, u32)) -> DateTime<Utc> {
     DateTime::from_timestamp(secs, nanos).unwrap_or_default()
 }
@@ -52,12 +65,17 @@ fn timestamp((secs, nanos): (i64, u32)) -> DateTime<Utc> {
 /// The subset of `statx` used by the filesystem module.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawStat {
+    /// Full `st_mode` (file type and permission bits).
     pub mode: u32,
+    /// Apparent size in bytes.
     pub size: u64,
     pub uid: u32,
     pub gid: u32,
+    /// `(dev, ino)` identifies an inode, used to detect that an entry was
+    /// replaced between two calls.
     pub dev: u64,
     pub ino: u64,
+    /// `(seconds, nanoseconds)` since the Unix epoch.
     pub modified: (i64, u32),
     /// Birth time when the filesystem reports it, change time otherwise.
     pub created: (i64, u32),

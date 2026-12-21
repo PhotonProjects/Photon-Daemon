@@ -803,6 +803,9 @@ async fn disk_usage_walk_and_cache() {
     assert!(results.into_iter().all(|r| r.unwrap() == expected + 1000));
 }
 
+/// 150 nested levels exceed the walker's `MAX_OPEN_DIRS` (64), so the usage
+/// walk, archiving, recursive chown and delete all go through descriptor
+/// eviction and re-opening.
 #[tokio::test]
 async fn deep_trees() {
     let env = env();

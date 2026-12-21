@@ -4,26 +4,38 @@ use std::io;
 
 use rustix::io::Errno;
 
+/// Errors of the filesystem module.
+///
+/// For every variant mapped to a 4xx status by [`FsError::http_status`], the
+/// `Display` message is returned verbatim to API clients, so messages must
+/// never include host paths.
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
     #[error("the requested file or directory does not exist")]
     NotFound,
     #[error("a file or directory already exists at that location")]
     Exists,
+    /// The path escapes the root, lexically (`..`) or through a symlink, or
+    /// hits a symlink loop.
     #[error("cannot perform that action: path resolves outside of the server root")]
     PathResolution,
     #[error("cannot perform that action: target is a directory")]
     IsDirectory,
     #[error("cannot perform that action: target is not a directory")]
     NotDirectory,
+    /// The server quota would be exceeded, or the host filesystem is full
+    /// (`ENOSPC`/`EDQUOT`).
     #[error("not enough disk space available to perform that action")]
     DiskSpace,
+    /// The path matches the egg's `file_denylist`.
     #[error("this file cannot be modified: present in egg denylist")]
     Denylisted,
     #[error("unknown or unsupported archive format")]
     UnknownArchive,
     #[error("invalid input: {0}")]
     BadRequest(String),
+    /// Any other OS or I/O error. Mapped to a 500 (message logged, not
+    /// shown) unless its kind has a better matching status.
     #[error(transparent)]
     Io(#[from] io::Error),
 }

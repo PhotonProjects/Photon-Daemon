@@ -6,6 +6,18 @@
 //! created with `O_CREAT | O_EXCL | O_NOFOLLOW` inside a parent directory that
 //! was resolved beneath the root. An entry replacing an existing file or
 //! symlink unlinks it first, so nothing is ever written through a symlink.
+//!
+//! Entry names are normalised lexically and confined to the extraction
+//! directory ([`entry_path`]). Parent directories are then resolved like any
+//! other path, following symlinks that stay inside the root: an archive (or
+//! an existing link) can therefore direct entries elsewhere in the server
+//! root, but never outside of it.
+//!
+//! Quota: every byte extracted (or written to an archive created inside the
+//! server) is checked against and added to the cached usage as it goes, so a
+//! lying header or a decompression bomb stops at the quota. The quota is the
+//! only size limit: with an unlimited quota, extraction is bounded only by
+//! the host disk.
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -34,11 +46,13 @@ const MAX_LINK_TARGET: u64 = 4096;
 /// Options used when creating an archive.
 #[derive(Debug, Clone, Default)]
 pub struct CreateOptions {
-    /// gzip level (0-9).
+    /// gzip level (0-9, higher values are clamped to 9).
     pub level: u32,
-    /// Gitignore-like patterns (newline separated) excluded from the archive.
+    /// Gitignore-like patterns (newline separated) excluded from the archive,
+    /// matched against paths relative to the archive base.
     pub ignore: String,
-    /// Maximum write speed in bytes per second (0 = unlimited).
+    /// Maximum write speed in bytes per second (0 = unlimited), measured on
+    /// the compressed output.
     pub write_limit: u64,
 }
 
@@ -59,6 +73,10 @@ pub fn write_tar_gz<W: Write>(
 
 /// Extracts a gzip compressed tarball read from `reader` into the server path
 /// `dir`, enforcing the sandbox and the disk quota. Blocking.
+///
+/// Used to restore backups and incoming transfers, which carry the complete
+/// server content: the egg denylist (a restriction on user edits) is not
+/// applied.
 pub fn extract_tar_gz<R: Read>(fs: &Filesystem, dir: &str, reader: R) -> Result<()> {
     let dir = clean(dir)?;
     let inner = &*fs.inner;
@@ -75,6 +93,8 @@ pub(crate) fn compress(inner: &Inner, dir: &str, files: &[String]) -> Result<Fil
     let dir_fd = root.open_dir(dir)?;
     let stamp = Utc::now().format("%Y-%m-%dT%H%M%S%z").to_string();
     let mut created = None;
+    // `O_EXCL` creation with a numbered suffix: never overwrites an entry,
+    // even one created concurrently with the same timestamp.
     for attempt in 0..100 {
         let name =
             if attempt == 0 { format!("archive-{stamp}.tar.gz") } else { format!("archive-{stamp}-{attempt}.tar.gz") };
@@ -95,9 +115,12 @@ pub(crate) fn compress(inner: &Inner, dir: &str, files: &[String]) -> Result<Fil
     Owner::from_config().apply_fd(fd.as_fd());
     // The archive may be created inside the tree being archived.
     let own = stat_fd(fd.as_fd())?;
+    // User archives reuse the backup compression level and are not throttled.
     let opts = CreateOptions { level: crate::config::get().system.backups.gzip_level(), ..CreateOptions::default() };
     let out = QuotaWriter { inner, file: File::from(fd) };
     if let Err(err) = write_tar_gz_impl(&root, dir, files, &opts, out, Some((own.dev, own.ino))) {
+        // Give back the bytes `QuotaWriter` accounted before removing the
+        // partial archive.
         if let Ok(st) = stat_at(dir_fd.as_fd(), name.as_str(), false) {
             inner.add_usage(-to_i64(st.size));
         }
@@ -111,9 +134,13 @@ pub(crate) fn compress(inner: &Inner, dir: &str, files: &[String]) -> Result<Fil
 /// Implementation of [`Filesystem::decompress`] (blocking).
 pub(crate) fn decompress(inner: &Inner, dir: &str, file: &str) -> Result<()> {
     let root = inner.open_root()?;
+    // Fail early when the destination is missing, not a directory or outside
+    // the root, before reading the archive.
     drop(root.open_dir(dir)?);
     let (fd, _) = open_regular(Lookup::Follow(&root, file), OFlags::RDONLY)?;
     let mut src = File::from(fd);
+    // The format is sniffed from the first block (one tar header), then the
+    // file is rewound for the actual decoder.
     let mut head = [0u8; 512];
     let len = read_full(&mut src, &mut head).map_err(FsError::from_io)?;
     src.seek(SeekFrom::Start(0)).map_err(FsError::from_io)?;
@@ -137,7 +164,9 @@ pub(crate) fn decompress(inner: &Inner, dir: &str, file: &str) -> Result<()> {
     res.map_err(invalid_archive)
 }
 
-/// Reports decoding errors of corrupted archives as bad requests.
+/// Reports decoding errors of corrupted archives as bad requests. Only
+/// errors without an OS error code are converted: those come from the
+/// decoders, while real I/O failures keep their status.
 fn invalid_archive(err: FsError) -> FsError {
     match err {
         FsError::Io(e)
@@ -160,6 +189,10 @@ fn invalid_archive(err: FsError) -> FsError {
 // Creation
 // ---------------------------------------------------------------------------
 
+/// Writes the tar.gz of `files` (or the whole `base` when empty) to `out` and
+/// returns `out` once the gzip stream is finished. `exclude` is the
+/// `(device, inode)` of an output file located inside the archived tree, so
+/// that the archive never contains itself.
 fn write_tar_gz_impl<W: Write>(
     root: &Root,
     base: &str,
@@ -168,13 +201,19 @@ fn write_tar_gz_impl<W: Write>(
     out: W,
     exclude: Option<(u64, u64)>,
 ) -> Result<W> {
+    // The throttle sits between the encoder and `out`: the limit applies to
+    // compressed bytes.
     let encoder = GzEncoder::new(Throttle::new(out, opts.write_limit), Compression::new(opts.level.min(9)));
     let mut writer = TarWriter { builder: tar::Builder::new(encoder), ignore: build_ignore(&opts.ignore), exclude };
     let base_fd = root.open_dir(base)?;
     if files.is_empty() {
         walk(base_fd, &mut Vec::new(), &mut writer)?;
     } else {
+        // `base_fd` was only opened to validate `base`.
         drop(base_fd);
+        // Each selected path is visited itself (which applies the ignore
+        // rules and writes its header), then walked if it is a directory.
+        // Overlapping selections produce duplicate entries.
         for file in files {
             let rel = clean(file)?;
             if rel.is_empty() {
@@ -211,8 +250,10 @@ fn write_tar_gz_impl<W: Write>(
     Ok(throttle.inner)
 }
 
+/// Walk visitor appending every entry to the tarball.
 struct TarWriter<W: Write> {
     builder: tar::Builder<GzEncoder<Throttle<W>>>,
+    /// Compiled [`CreateOptions::ignore`], `None` when empty.
     ignore: Option<Gitignore>,
     /// (device, inode) of the archive being written, never archived.
     exclude: Option<(u64, u64)>,
@@ -220,6 +261,8 @@ struct TarWriter<W: Write> {
 
 impl<W: Write> Visitor for TarWriter<W> {
     fn visit(&mut self, dir: BorrowedFd<'_>, name: &std::ffi::CStr, _kind: FileType, rel: &[u8]) -> Result<bool> {
+        // The walker's type hint is ignored: the header needs a fresh `lstat`
+        // anyway (mode, owner, mtime).
         let st = match stat_at(dir, name, false) {
             Ok(st) => st,
             Err(Errno::NOENT) => return Ok(false),
@@ -252,6 +295,8 @@ impl<W: Write> Visitor for TarWriter<W> {
                     Err(FsError::NotFound | FsError::IsDirectory | FsError::BadRequest(_)) => return Ok(false),
                     Err(err) => return Err(err),
                 };
+                // Size of the inode actually opened, not of the earlier
+                // `lstat`: `ExactReader` keeps the data consistent with it.
                 let size = u64::try_from(fst.st_size).unwrap_or(0);
                 header.set_entry_type(tar::EntryType::Regular);
                 header.set_size(size);
@@ -261,6 +306,7 @@ impl<W: Write> Visitor for TarWriter<W> {
                 Ok(false)
             }
             FileType::Symlink => {
+                // The target is stored verbatim, wherever it points.
                 let target = match rfs::readlinkat(dir, name, Vec::new()) {
                     Ok(target) => target,
                     Err(Errno::NOENT | Errno::INVAL) => return Ok(false),
@@ -278,6 +324,8 @@ impl<W: Write> Visitor for TarWriter<W> {
     }
 }
 
+/// Compiles newline separated gitignore patterns. Invalid lines are logged and
+/// skipped; `None` when there is no pattern or the set fails to build.
 fn build_ignore(patterns: &str) -> Option<Gitignore> {
     if patterns.trim().is_empty() {
         return None;
@@ -316,10 +364,17 @@ impl<R: Read> Read for ExactReader<R> {
 }
 
 /// Limits the write throughput (bytes per second, `0` = unlimited).
+///
+/// The limit applies to the average rate since creation: after each write the
+/// thread sleeps until `written / limit` seconds have elapsed. Time spent
+/// waiting on the input (slow disk, compression) is therefore credited, and
+/// later writes may burst to catch up. Sleeps block the calling thread, so it
+/// must only be used from blocking contexts.
 struct Throttle<W> {
     inner: W,
     limit: u64,
     start: Instant,
+    /// Bytes written since `start` (only tracked when limited).
     written: u64,
 }
 
@@ -348,7 +403,10 @@ impl<W: Write> Write for Throttle<W> {
     }
 }
 
-/// File writer enforcing the server quota.
+/// File writer enforcing the server quota: each write is checked against the
+/// cached usage before it happens and the bytes actually written are added
+/// to it. A quota error is tunnelled through `io::Error` (see
+/// [`FsError::into_io`]) and recovered by [`FsError::from_io`].
 struct QuotaWriter<'a> {
     inner: &'a Inner,
     file: File,
@@ -371,6 +429,8 @@ impl Write for QuotaWriter<'_> {
 // Extraction
 // ---------------------------------------------------------------------------
 
+/// Container or compression format of an archive given to `decompress`.
+/// Compressed formats may wrap a tarball or a single file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
     Zip,
@@ -414,6 +474,8 @@ fn is_tar_header(block: &[u8]) -> bool {
     if &block[257..262] == b"ustar" {
         return true;
     }
+    // The checksum (bytes 148..156) is the unsigned sum of the header with the
+    // checksum field itself counted as spaces.
     let Some(stored) = parse_octal(&block[148..156]) else { return false };
     let sum: u64 = block[..512]
         .iter()
@@ -423,6 +485,7 @@ fn is_tar_header(block: &[u8]) -> bool {
     stored == sum
 }
 
+/// Parses a NUL or space padded octal header field.
 fn parse_octal(field: &[u8]) -> Option<u64> {
     let text = std::str::from_utf8(field).ok()?.trim_matches(|c: char| c == '\0' || c == ' ');
     if text.is_empty() {
@@ -431,6 +494,9 @@ fn parse_octal(field: &[u8]) -> Option<u64> {
     u64::from_str_radix(text, 8).ok()
 }
 
+/// Whether `name` has a compressed tarball extension. Used together with the
+/// header check to decide whether a decompressed stream holds a tarball or a
+/// single file.
 fn is_tarball_name(name: &str) -> bool {
     const EXTENSIONS: &[&str] = &[
         ".tar.gz",
@@ -450,7 +516,9 @@ fn is_tarball_name(name: &str) -> bool {
     EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
 }
 
-/// Output name of a single compressed file (`log.txt.gz` -> `log.txt`).
+/// Output name of a single compressed file (`log.txt.gz` -> `log.txt`). When
+/// no known extension can be stripped, `.out` is appended instead so the
+/// output never replaces the archive itself.
 fn single_file_name(name: &str) -> String {
     const EXTENSIONS: &[&str] = &[".gz", ".gzip", ".bz2", ".bz", ".xz", ".zst", ".zstd", ".lz"];
     let lower = name.to_ascii_lowercase();
@@ -469,6 +537,7 @@ fn extract_stream<R: Read>(ex: &mut Extractor<'_>, mut reader: R, name: &str) ->
     let len = read_full(&mut reader, &mut head).map_err(FsError::from_io)?;
     head.truncate(len);
     let tarball = is_tar_header(&head) || is_tarball_name(name);
+    // Put the sniffed bytes back in front of the rest of the stream.
     let mut stream = Cursor::new(head).chain(reader);
     if tarball {
         return extract_tar(ex, stream);
@@ -490,6 +559,7 @@ fn extract_tar<R: Read>(ex: &mut Extractor<'_>, reader: R) -> Result<()> {
         let mtime = header.mtime().ok().and_then(|t| i64::try_from(t).ok());
         let kind = header.entry_type();
         let res = match kind {
+            // The `tar` crate expands sparse entries (holes read as zeros).
             tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse => {
                 ex.file(&rel, mode, mtime, &mut entry)
             }
@@ -498,6 +568,8 @@ fn extract_tar<R: Read>(ex: &mut Extractor<'_>, reader: R) -> Result<()> {
                 Some(target) => ex.symlink(&rel, &target),
                 None => Ok(()),
             },
+            // Hard link targets are archive paths, confined to the extraction
+            // directory like entry names.
             tar::EntryType::Link => match entry.link_name_bytes().and_then(|target| ex.target(&target)) {
                 Some(target) => ex.hardlink(&rel, &target),
                 None => Ok(()),
@@ -512,6 +584,8 @@ fn extract_tar<R: Read>(ex: &mut Extractor<'_>, reader: R) -> Result<()> {
 
 fn extract_zip<R: Read + Seek>(ex: &mut Extractor<'_>, reader: R) -> Result<()> {
     let mut zip = zip::ZipArchive::new(reader).map_err(zip_error)?;
+    // Fail fast from the sizes declared in the central directory. They can
+    // lie, so the quota is still enforced on the real data while writing.
     if ex.inner.disk_limit.load(std::sync::atomic::Ordering::Relaxed) > 0 {
         let mut total = 0u64;
         for i in 0..zip.len() {
@@ -533,6 +607,7 @@ fn extract_zip<R: Read + Seek>(ex: &mut Extractor<'_>, reader: R) -> Result<()> 
         let res = if entry.is_dir() {
             ex.dir(&rel, mode.unwrap_or(0o755))
         } else if entry.is_symlink() {
+            // Zip stores the link target as the entry content.
             let mut target = Vec::new();
             match (&mut entry).take(MAX_LINK_TARGET).read_to_end(&mut target) {
                 Ok(_) => ex.symlink(&rel, &target),
@@ -559,6 +634,10 @@ fn zip_error(err: zip::result::ZipError) -> FsError {
 
 /// Server path of an archive entry inside `base`, or `None` when the entry
 /// name is unsafe (climbs above the extraction directory, NUL byte) or empty.
+///
+/// This is the zip-slip defence: absolute names are made relative to `base`
+/// and `..` may not climb above it. Invalid UTF-8 is replaced lossily, so such
+/// names do not round-trip exactly.
 fn entry_path(base: &str, raw: &[u8]) -> Option<String> {
     let name = String::from_utf8_lossy(raw);
     if name.contains('\0') {
@@ -595,7 +674,9 @@ struct Extractor<'a> {
     /// Clean server path of the extraction directory.
     base: String,
     owner: Owner,
+    /// `false` for trusted restores (backups, transfers).
     check_denylist: bool,
+    /// Copy buffer reused for every file.
     buf: Vec<u8>,
     /// Last parent directory used (archives list files directory by
     /// directory, this saves most path resolutions).
@@ -615,10 +696,12 @@ impl<'a> Extractor<'a> {
         }
     }
 
+    /// See [`entry_path`].
     fn target(&self, raw: &[u8]) -> Option<String> {
         entry_path(&self.base, raw)
     }
 
+    /// Denylist check on the entry path as named in the archive.
     fn check_denied(&self, rel: &str) -> Result<()> {
         if self.check_denylist && self.inner.is_denied(rel) { Err(FsError::Denylisted) } else { Ok(()) }
     }
@@ -648,6 +731,9 @@ impl<'a> Extractor<'a> {
         }
     }
 
+    /// Writes a regular file entry. An existing file is unlinked and a new
+    /// inode created, so hard links to the old file keep their content. If
+    /// the copy fails, the partial file is removed and its bytes given back.
     fn file(&mut self, rel: &str, mode: u32, mtime: Option<i64>, data: &mut dyn Read) -> Result<()> {
         self.check_denied(rel)?;
         let name = self.prepare_parent(rel)?;
@@ -663,6 +749,7 @@ impl<'a> Extractor<'a> {
         }
         // Never restore setuid/setgid/sticky bits from an archive.
         rfs::fchmod(&file, Mode::from_raw_mode(mode & 0o777))?;
+        // Best effort; the access time is set to the archived mtime too.
         if let Some(secs) = mtime {
             let ts = Timespec { tv_sec: secs, tv_nsec: 0 };
             let _ = rfs::futimens(&file, &Timestamps { last_access: ts, last_modification: ts });
@@ -671,6 +758,8 @@ impl<'a> Extractor<'a> {
         Ok(())
     }
 
+    /// Creates a directory entry. The archived mode is also applied when the
+    /// directory already exists.
     fn dir(&mut self, rel: &str, mode: u32) -> Result<()> {
         self.check_denied(rel)?;
         let fd = self.root.mkdir_all(rel, self.owner)?;
@@ -679,6 +768,13 @@ impl<'a> Extractor<'a> {
         Ok(())
     }
 
+    /// Creates a symlink entry, replacing an existing non-directory entry.
+    ///
+    /// The target is stored verbatim, even when absolute or climbing with
+    /// `..`: every later access by the daemon is resolved beneath the root, so
+    /// an escaping link is unusable through the API, and inside the container
+    /// it resolves within the container's own filesystem. The link's length
+    /// counts as used space, like in the usage walk.
     fn symlink(&mut self, rel: &str, target: &[u8]) -> Result<()> {
         self.check_denied(rel)?;
         if target.is_empty() || target.contains(&0) {
@@ -701,11 +797,19 @@ impl<'a> Extractor<'a> {
         Err(FsError::Exists)
     }
 
+    /// Creates a hard link entry to `target` (a server path already confined
+    /// to the extraction directory). Best effort: a missing target or a link
+    /// the kernel refuses is logged and skipped. No usage is added, the data
+    /// is shared; the next usage walk counts the new name.
+    ///
+    /// The denylist is checked on the link name only, not on its target.
     fn hardlink(&mut self, rel: &str, target: &str) -> Result<()> {
         self.check_denied(rel)?;
         if rel == target {
             return Ok(());
         }
+        // `linkat` without `AT_SYMLINK_FOLLOW`: a symlink target is linked
+        // itself, never followed.
         let (src_dir, src_name) = self.root.parent(target)?;
         let name = self.prepare_parent(rel)?;
         let Some((_, dir)) = &self.parent else { return Err(FsError::NotFound) };
@@ -727,6 +831,8 @@ impl<'a> Extractor<'a> {
 /// Creates a fresh regular file, replacing an existing non-directory entry
 /// (never opening or following it).
 fn create_replacing(inner: &Inner, dir: BorrowedFd<'_>, name: &str) -> Result<OwnedFd> {
+    // Bounded retries: something (the running server) may keep recreating
+    // the entry between the unlink and the create.
     for _ in 0..4 {
         match create_new(dir, name, OFlags::WRONLY, 0o644) {
             Err(FsError::Exists) => remove_non_dir(inner, dir, name)?,
@@ -736,7 +842,9 @@ fn create_replacing(inner: &Inner, dir: BorrowedFd<'_>, name: &str) -> Result<Ow
     Err(FsError::Exists)
 }
 
-/// Unlinks the entry `name` unless it is a directory.
+/// Unlinks the entry `name` unless it is a directory ([`FsError::IsDirectory`],
+/// which makes the archive entry skipped), and subtracts its size from the
+/// cached usage. A missing entry is not an error.
 fn remove_non_dir(inner: &Inner, dir: BorrowedFd<'_>, name: &str) -> Result<()> {
     let st = match stat_at(dir, name, false) {
         Ok(st) => st,
@@ -757,6 +865,9 @@ fn remove_non_dir(inner: &Inner, dir: BorrowedFd<'_>, name: &str) -> Result<()> 
     Ok(())
 }
 
+/// Copies `src` to `dst`, checking the quota before each chunk and adding
+/// each chunk to the cached usage once written. `written` is updated as it
+/// goes so the caller can give the bytes back if the copy fails midway.
 fn copy_with_quota(inner: &Inner, src: &mut dyn Read, dst: &mut File, buf: &mut [u8], written: &mut u64) -> Result<()> {
     loop {
         let n = match src.read(buf) {
@@ -773,6 +884,8 @@ fn copy_with_quota(inner: &Inner, src: &mut dyn Read, dst: &mut File, buf: &mut 
     }
 }
 
+/// Reads until `buf` is full or the end of the input; returns the number of
+/// bytes read (smaller than `buf` only at the end of the input).
 fn read_full<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut len = 0;
     while len < buf.len() {
@@ -786,7 +899,9 @@ fn read_full<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) -> io::Result<usi
     Ok(len)
 }
 
-/// Streaming zstd decoder supporting multiple (and skippable) frames.
+/// Streaming zstd decoder supporting multiple (and skippable) frames, so that
+/// concatenated `.zst` files (as produced by `zstd -c a b`) decode fully.
+/// Decodes one block at a time, which bounds memory to the frame window.
 struct ZstdReader<R: BufRead> {
     src: R,
     decoder: ruzstd::decoding::FrameDecoder,

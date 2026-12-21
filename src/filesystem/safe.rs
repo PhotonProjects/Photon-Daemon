@@ -40,6 +40,10 @@ pub(crate) const MAX_SYMLINK_HOPS: usize = 40;
 /// safety check inconclusive; the lookup is then simply retried.
 const OPENAT2_RETRIES: usize = 16;
 
+/// `RESOLVE_BENEATH` confines the lookup below the starting descriptor;
+/// `RESOLVE_NO_MAGICLINKS` refuses procfs "magic" links (`/proc/<pid>/fd/*`,
+/// `/proc/<pid>/root`...), which the kernel would otherwise follow to any
+/// file regardless of where they point.
 const RESOLVE: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_MAGICLINKS);
 
 /// Returns whether `openat2` with the resolve flags used here works on this
@@ -61,7 +65,10 @@ fn openat2_available(probe_dir: BorrowedFd<'_>) -> bool {
 /// Opens `rel` (a clean relative path, `""` meaning `dir` itself) beneath
 /// `dir`. `O_CLOEXEC` is always added. Symlinks are followed only while they
 /// stay beneath `dir`; the final component is not followed when `flags`
-/// contains `O_NOFOLLOW`.
+/// contains `O_NOFOLLOW`. `userspace` forces the fallback resolver.
+///
+/// An escape attempt fails with `EXDEV` (`ELOOP` for too many links or a
+/// magic link), both reported as [`FsError::PathResolution`].
 pub(crate) fn resolve_beneath(
     dir: BorrowedFd<'_>,
     rel: &str,
@@ -104,6 +111,8 @@ pub(crate) fn resolve_userspace(
     let mut hops = 0usize;
 
     loop {
+        // Every component consumed (empty path, or one ending with `..`):
+        // the target is the current directory itself.
         let Some(comp) = pending.pop() else {
             let cur = stack.last().map_or(root, |fd| fd.as_fd());
             return rfs::openat(cur, ".", flags, mode);
@@ -116,6 +125,11 @@ pub(crate) fn resolve_userspace(
         }
         let cur = stack.last().map_or(root, |fd| fd.as_fd());
         if pending.is_empty() {
+            // Final component: opened with the caller's flags, but always
+            // with `O_NOFOLLOW` so that a symlink is expanded here rather
+            // than by the kernel. This also covers `O_CREAT` through a final
+            // dangling link: the link is spliced and the creation happens at
+            // its (confined) target.
             match rfs::openat(cur, comp.as_slice(), flags | OFlags::NOFOLLOW, mode) {
                 Ok(fd) => {
                     // `O_PATH | O_NOFOLLOW` opens the link itself.
@@ -137,6 +151,8 @@ pub(crate) fn resolve_userspace(
                 Err(err) => return Err(err),
             }
         } else {
+            // Intermediate component: must be a directory (pushed on the
+            // stack) or a symlink (expanded); anything else is `ENOTDIR`.
             let fd =
                 rfs::openat(cur, comp.as_slice(), OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
             let st = rfs::fstat(&fd)?;
@@ -161,6 +177,10 @@ fn push_components(pending: &mut Vec<Vec<u8>>, path: &[u8]) {
     }
 }
 
+/// Replaces a symlink just read with the components of its `target`. A
+/// relative target is resolved from the directory containing the link, which
+/// is the current top of the stack; absolute targets are refused, and the hop
+/// counter bounds link loops.
 fn splice_symlink(pending: &mut Vec<Vec<u8>>, hops: &mut usize, target: &[u8]) -> rustix::io::Result<()> {
     *hops += 1;
     if *hops > MAX_SYMLINK_HOPS {
@@ -206,13 +226,18 @@ pub(crate) fn join(base: &str, name: &str) -> String {
 
 /// Descriptor of a server root directory.
 pub(crate) struct Root {
+    /// `O_PATH` descriptor every lookup starts from.
     fd: OwnedFd,
+    /// Forces the userspace resolver even when `openat2` is available.
     userspace: bool,
 }
 
 impl Root {
     /// Opens the root directory. It is re-opened for every operation so that
     /// a deleted and recreated root (reinstall) is always picked up.
+    ///
+    /// `path` comes from the host configuration and is trusted: it is opened
+    /// with a plain `open`, so symlinks in it are followed.
     pub(crate) fn open(path: &Path, userspace: bool) -> Result<Self> {
         let fd = rfs::open(path, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
         Ok(Self { fd, userspace })
@@ -256,6 +281,8 @@ impl Root {
             Err(err) => return Err(err.into()),
         }
         let mut cur = self.resolve("", flags, Mode::empty())?;
+        // `end` tracks the byte offset of the end of `comp` in `rel`, so that
+        // `prefix` is the path up to and including the current component.
         let mut end = 0;
         for comp in rel.split('/') {
             end += comp.len();
@@ -264,12 +291,16 @@ impl Root {
             end += 1;
             match rfs::mkdirat(&cur, comp, Mode::from_raw_mode(0o755)) {
                 Ok(()) => {
+                    // `O_NOFOLLOW`: the entry could have been swapped for a
+                    // symlink right after `mkdirat`.
                     let fd = rfs::openat(&cur, comp, flags | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
                     // Not affected by the process umask.
                     rfs::fchmod(&fd, Mode::from_raw_mode(0o755))?;
                     owner.apply_fd(fd.as_fd());
                     cur = fd;
                 }
+                // Existing entry (or created concurrently): resolve it from the
+                // root so that a symlink is followed only inside the root.
                 Err(Errno::EXIST) => {
                     cur = match self.resolve(prefix, flags, Mode::empty()) {
                         Ok(fd) => fd,
@@ -292,7 +323,8 @@ pub(crate) struct Owner {
 }
 
 impl Owner {
-    /// Reads the configured uid/gid.
+    /// Reads the configured uid/gid (`system.user`, resolved at boot by
+    /// `system::ensure_user`).
     pub(crate) fn from_config() -> Self {
         let cfg = crate::config::get();
         Self { uid: Uid::from_raw_unchecked(cfg.system.user.uid), gid: Gid::from_raw_unchecked(cfg.system.user.gid) }
@@ -325,7 +357,13 @@ fn tolerate_eperm(res: rustix::io::Result<()>) -> rustix::io::Result<()> {
     }
 }
 
-/// Descriptor of `/proc/self/fd`, if procfs is mounted.
+/// Descriptor of `/proc/self/fd`, if procfs is mounted. Opened once and
+/// cached for the life of the process.
+///
+/// The filesystem type is checked because re-opening through this directory
+/// is only safe if its entries are the kernel's magic links to our own
+/// descriptors; anything else mounted on `/proc` could redirect the re-open
+/// to an arbitrary file.
 fn proc_self_fd() -> Option<BorrowedFd<'static>> {
     static PROC: OnceLock<Option<OwnedFd>> = OnceLock::new();
     PROC.get_or_init(|| {
@@ -375,6 +413,9 @@ pub(crate) fn open_regular(lookup: Lookup<'_>, access: OFlags) -> Result<(OwnedF
     }
     let flags = access | OFlags::CLOEXEC | OFlags::NOCTTY;
     if let Some(proc_fd) = proc_self_fd() {
+        // Opening `/proc/self/fd/<n>` follows the magic link to the inode
+        // behind `handle`, so the file checked above is the one opened even if
+        // the path was changed in the meantime.
         let fd = rfs::openat(proc_fd, DecInt::from_fd(&handle), flags, Mode::empty())?;
         return Ok((fd, st));
     }
@@ -392,6 +433,9 @@ pub(crate) fn open_regular(lookup: Lookup<'_>, access: OFlags) -> Result<(OwnedF
 
 /// Changes the permission bits of the inode behind an `O_PATH` handle
 /// without opening it (works for every file type, never follows symlinks).
+/// `fchmod` is not used because it fails with `EBADF` on `O_PATH`
+/// descriptors. Without procfs, only directories can be handled (they are
+/// safe to open for real).
 pub(crate) fn chmod_handle(handle: BorrowedFd<'_>, st: &Stat, mode: Mode) -> Result<()> {
     if let Some(proc_fd) = proc_self_fd() {
         return Ok(rfs::chmodat(proc_fd, DecInt::from_fd(handle), mode, AtFlags::empty())?);

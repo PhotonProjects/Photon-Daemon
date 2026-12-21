@@ -8,6 +8,7 @@
 /// Number of leading bytes inspected.
 pub(crate) const SAMPLE_SIZE: usize = 512;
 
+// `inode/*` types follow the names used by `file --mime-type`.
 pub(crate) const DIRECTORY: &str = "inode/directory";
 pub(crate) const SYMLINK: &str = "inode/symlink";
 pub(crate) const EMPTY: &str = "inode/x-empty";
@@ -25,6 +26,8 @@ const TEXTUAL_APPLICATION_TYPES: &[&str] = &[
     "application/x-sh",
 ];
 
+/// Text encoding guessed from a sample, reported as the `charset` of
+/// `text/plain`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Text {
     Utf8,
@@ -58,6 +61,8 @@ pub(crate) fn detect(name: &str, sample: &[u8]) -> String {
         .to_owned();
     }
     match infer::get(sample) {
+        // A jar is a zip archive; report it as such only when the extension
+        // says so, since the content alone cannot tell them apart.
         Some(kind) if kind.mime_type() == "application/zip" && has_extension(name, "jar") => {
             "application/jar".to_owned()
         }
@@ -72,6 +77,8 @@ fn textual_guess(name: &str) -> Option<&'static str> {
     (guess.starts_with("text/") || TEXTUAL_APPLICATION_TYPES.contains(&guess)).then_some(guess)
 }
 
+/// Case-insensitive extension check; a bare `.ext` (hidden file without a
+/// stem) does not count.
 fn has_extension(name: &str, ext: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(stem, e)| !stem.is_empty() && e.eq_ignore_ascii_case(ext))
 }
@@ -97,6 +104,9 @@ fn text_kind(sample: &[u8]) -> Option<Text> {
     }
 }
 
+/// Control bytes (C0 and DEL) that do not occur in text. Tab, line feed,
+/// vertical tab, form feed, carriage return and escape (`0x1b`, used by ANSI
+/// colour codes in logs) are allowed.
 fn is_binary_control(b: u8) -> bool {
     matches!(b, 0x00..=0x08 | 0x0e..=0x1a | 0x1c..=0x1f | 0x7f)
 }

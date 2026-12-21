@@ -3,6 +3,17 @@
 //! The layout is intentionally compatible with the node configuration that
 //! panels generate, so a configuration produced by Photon Panel (or copied from
 //! a "configure" token) can be dropped in as is. Every key has a sane default.
+//!
+//! Every struct is `#[serde(default)]`: missing keys take their default and
+//! unknown keys are ignored, so files written by other Wings-compatible tools
+//! load unchanged. Some keys are accepted only for that compatibility and
+//! have no effect; their documentation says so.
+//!
+//! The loaded configuration lives in a process-wide `Arc` snapshot (see
+//! [`get`]). The daemon changes it at boot (discovered uid/gid, timezone,
+//! Docker network gateway, ACME certificate paths) and when the Panel pushes
+//! a new configuration (`POST /api/update`). Writers replace the whole
+//! snapshot; readers never see a partial update.
 
 mod docker;
 
@@ -28,13 +39,18 @@ pub fn get() -> Arc<Config> {
     CONFIG.get_or_init(|| RwLock::new(Arc::new(Config::default()))).read().expect("config lock poisoned").clone()
 }
 
-/// Replaces the global configuration.
+/// Replaces the global configuration (in memory only).
 pub fn set(cfg: Config) {
     let lock = CONFIG.get_or_init(|| RwLock::new(Arc::new(Config::default())));
     *lock.write().expect("config lock poisoned") = Arc::new(cfg);
 }
 
-/// Applies a mutation to the global configuration.
+/// Applies a mutation to the global configuration and returns the new
+/// snapshot. The change is in memory only (see [`save_current`]).
+///
+/// `f` runs on a copy while the write lock is held, so concurrent updates
+/// are serialised. It must not call [`get`], [`set`] or [`update`]: the lock
+/// is not reentrant and the call would deadlock.
 pub fn update<F: FnOnce(&mut Config)>(f: F) -> Arc<Config> {
     let lock = CONFIG.get_or_init(|| RwLock::new(Arc::new(Config::default())));
     let mut guard = lock.write().expect("config lock poisoned");
@@ -49,6 +65,8 @@ pub fn path() -> PathBuf {
     CONFIG_PATH.get().cloned().unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH))
 }
 
+/// Records the path of the configuration file, used by [`path`] and
+/// [`save_current`]. Only the first call has an effect.
 pub fn set_path(p: PathBuf) {
     let _ = CONFIG_PATH.set(p);
 }
@@ -58,12 +76,14 @@ pub fn save_current() -> Result<()> {
     get().save(&path())
 }
 
+/// Root of `config.yml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Enables debug logging.
+    /// Enables debug logging (also enabled by `--debug`).
     pub debug: bool,
-    /// Name used in logs and in the container labels.
+    /// Value of the `Service` label set on server and installer containers.
+    /// An empty value is replaced by `Photon` when loading.
     pub app_name: String,
     /// Unique identifier of this node.
     pub uuid: String,
@@ -76,16 +96,25 @@ pub struct Config {
     pub system: SystemConfiguration,
     pub docker: DockerConfiguration,
     pub throttles: ConsoleThrottles,
-    /// Base URL of the Panel (e.g. `https://panel.example.com`).
+    /// Base URL of the Panel (e.g. `https://panel.example.com`). Surrounding
+    /// whitespace and trailing slashes are removed when loading. Its origin
+    /// is always allowed to use the websocket and the API from a browser.
     pub remote: String,
     pub remote_query: RemoteQueryConfiguration,
-    /// Host directories that eggs/servers are allowed to mount.
+    /// Host directories that eggs/servers are allowed to mount. A mount source
+    /// must be absolute, contain no `..` and be equal to or below one of these
+    /// paths; other mounts are dropped with a warning. Empty allows none.
     pub allowed_mounts: Vec<String>,
-    /// Extra origins allowed to connect to the websocket / API from a browser.
+    /// Extra origins allowed to connect to the websocket / API from a browser,
+    /// compared exactly (trailing slash ignored). `*` allows any origin.
     pub allowed_origins: Vec<String>,
     /// Sends `Access-Control-Allow-Private-Network: true` on CORS preflights.
     pub allow_cors_private_network: bool,
     /// Ignores configuration pushed by the Panel through `POST /api/update`.
+    /// When `false`, a pushed configuration is merged into the current one,
+    /// validated and saved to disk. The discovered uid/gid are kept, as are
+    /// the current timezone when the Panel sends none and the local
+    /// certificate paths while TLS stays enabled.
     pub ignore_panel_config_updates: bool,
 }
 
@@ -111,9 +140,12 @@ impl Default for Config {
     }
 }
 
+/// HTTP API listener (`api`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApiConfiguration {
+    /// IP address the API listens on (IPv4 or IPv6, brackets optional). Host
+    /// names are not resolved.
     pub host: String,
     pub port: u16,
     pub ssl: SslConfiguration,
@@ -125,11 +157,16 @@ pub struct ApiConfiguration {
     /// host rules (`example.com`, also covering subdomains) allow the public
     /// addresses of matching hosts.
     pub remote_download_allowlist: Vec<String>,
-    /// Maximum size of an uploaded file, in MiB.
+    /// Maximum size of an uploaded file, in MiB. Values below 1 are treated
+    /// as 1 MiB (there is no "unlimited").
     pub upload_limit: u64,
-    /// Reverse proxies allowed to set `X-Forwarded-For`.
+    /// Reverse proxies (IPs or CIDRs) allowed to set `X-Forwarded-For` /
+    /// `X-Real-IP`. The client address is the rightmost forwarded entry that
+    /// is not a trusted proxy. Empty trusts no proxy: the peer address is
+    /// used.
     pub trusted_proxies: Vec<String>,
-    /// Number of worker threads of the async runtime (0 = automatic).
+    /// Number of worker threads of the async runtime (0 = automatic: the CPU
+    /// count clamped to 2..=4). Read once at startup.
     pub worker_threads: usize,
 }
 
@@ -148,20 +185,27 @@ impl Default for ApiConfiguration {
     }
 }
 
+/// TLS of the HTTP API (`api.ssl`). With `--auto-tls`, these fields are set
+/// to the ACME certificate at startup.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SslConfiguration {
     pub enabled: bool,
+    /// Path of the PEM certificate chain. Required when `enabled`.
     pub cert: String,
+    /// Path of the PEM private key. Required when `enabled`.
     pub key: String,
 }
 
+/// Requests made to the Panel (`remote_query`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemoteQueryConfiguration {
-    /// Timeout of requests made to the Panel, in seconds.
+    /// Timeout of requests made to the Panel, in seconds (at least 5; `0` is
+    /// reset to 30 when loading).
     pub timeout: u64,
-    /// Number of servers fetched per page when booting.
+    /// Number of servers fetched per page when booting (`0` is reset to 50
+    /// when loading).
     pub boot_servers_per_page: u32,
 }
 
@@ -171,21 +215,28 @@ impl Default for RemoteQueryConfiguration {
     }
 }
 
+/// Console flood protection (`throttles`). Within each window, output beyond
+/// either limit is dropped (not delayed) and a single warning is sent to the
+/// console. Startup detection still sees dropped lines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConsoleThrottles {
+    /// When `false`, every console line is forwarded.
     pub enabled: bool,
-    /// Maximum number of lines allowed per `line_reset_interval`.
+    /// Maximum number of lines allowed per `line_reset_interval` (values
+    /// below 1 count as 1).
     pub lines: u64,
     /// Maximum number of bytes allowed per `line_reset_interval`, so that
     /// huge lines or binary output cannot flood the websockets. 0 means
     /// `lines` x 256.
     pub bytes: u64,
-    /// Window of the throttle, in milliseconds.
+    /// Window of the throttle, in milliseconds (`0` is reset to 100 when
+    /// loading).
     pub line_reset_interval: u64,
 }
 
 impl ConsoleThrottles {
+    /// Effective byte limit per window, resolving `bytes = 0`.
     pub fn byte_limit(&self) -> u64 {
         if self.bytes > 0 { self.bytes } else { self.lines.max(1).saturating_mul(256) }
     }
@@ -197,38 +248,51 @@ impl Default for ConsoleThrottles {
     }
 }
 
+/// Host paths, system user and background tasks (`system`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SystemConfiguration {
-    /// Root directory of the daemon's own data.
+    /// Root directory of the daemon's own data (`states.json`,
+    /// `activity.jsonl`, ACME certificate cache). Must be absolute.
     pub root_directory: String,
+    /// Directory of `daemon.log` and of the installation logs (`install/`).
     pub log_directory: String,
-    /// Directory containing the server volumes.
+    /// Directory containing the server volumes, one `<data>/<server uuid>`
+    /// directory per server. Must be absolute.
     pub data: String,
     /// Directory used to store transfer archives.
     pub archive_directory: String,
-    /// Directory used to store local backups.
+    /// Directory used to store local backups (`<backup_directory>/<server>/`).
+    /// Must be absolute.
     pub backup_directory: String,
     /// Directory for temporary files (installation scripts, S3 uploads...).
     pub tmp_directory: String,
-    /// System user owning the server files.
+    /// System user owning the server files. Created at boot if missing
+    /// (unless rootless mode is enabled).
     pub username: String,
-    /// Timezone passed to the containers (`TZ`).
+    /// Timezone passed to the containers (`TZ`). Empty means detected from
+    /// the host at boot (see `system::configure_timezone`).
     pub timezone: String,
     pub user: SystemUser,
     pub passwd: PasswdConfiguration,
     pub machine_id: MachineIdConfiguration,
     /// Interval (seconds) between two disk usage computations of a server.
+    /// Between two walks, usage is tracked incrementally. `0` is reset to 150
+    /// when loading.
     pub disk_check_interval: u64,
-    /// Interval (seconds) between two flushes of activity logs to the Panel.
+    /// Interval (seconds) between two flushes of activity logs to the Panel
+    /// (at least 5).
     pub activity_send_interval: u64,
-    /// Maximum number of activity entries sent per request.
+    /// Maximum number of activity entries sent per request (at least 1).
     pub activity_send_count: usize,
-    /// Fixes file ownership of every server on boot.
+    /// Fixes file ownership of every server on boot (recursive chown to
+    /// `user.uid`/`user.gid`).
     pub check_permissions_on_boot: bool,
-    /// Installs a logrotate configuration for the daemon logs.
+    /// Installs a logrotate configuration for the daemon logs, unless one
+    /// already exists or `/etc/logrotate.d` is missing.
     pub enable_log_rotate: bool,
-    /// Number of console lines sent to a websocket when it requests logs.
+    /// Number of console lines sent to a websocket when it requests logs (at
+    /// least 1).
     pub websocket_log_count: u32,
     pub sftp: SftpConfiguration,
     pub crash_detection: CrashDetection,
@@ -268,27 +332,41 @@ impl Default for SystemConfiguration {
     }
 }
 
+/// Owner of server files (`system.user`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SystemUser {
     pub rootless: RootlessConfiguration,
+    /// Owner of server files and, outside rootless mode, user of container
+    /// processes. Resolved at boot from `username` (or the daemon's own ids
+    /// in rootless mode): values in the file or pushed by the Panel are
+    /// overwritten.
     pub uid: u32,
+    /// Group of `uid`, resolved the same way.
     pub gid: u32,
 }
 
+/// Rootless mode (`system.user.rootless`), for a daemon running without root
+/// privileges (typically with rootless Docker).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RootlessConfiguration {
+    /// Uses the daemon's own uid/gid as file owner and skips the creation of
+    /// the system user.
     pub enabled: bool,
+    /// User container processes run as in rootless mode.
     pub container_uid: u32,
+    /// Group container processes run as in rootless mode.
     pub container_gid: u32,
 }
 
+/// Generated account files for containers (`system.passwd`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PasswdConfiguration {
     /// Mounts generated `/etc/passwd` and `/etc/group` files in containers.
     pub enable: bool,
+    /// Host directory where the `passwd` and `group` files are written.
     pub directory: String,
 }
 
@@ -298,11 +376,14 @@ impl Default for PasswdConfiguration {
     }
 }
 
+/// Per-server machine ids (`system.machine_id`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MachineIdConfiguration {
     /// Mounts a per-server `/etc/machine-id` in containers.
     pub enable: bool,
+    /// Host directory holding one machine-id file per server, named after the
+    /// server UUID.
     pub directory: String,
 }
 
@@ -312,10 +393,14 @@ impl Default for MachineIdConfiguration {
     }
 }
 
+/// Built-in SFTP server (`system.sftp`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SftpConfiguration {
+    /// Address the SFTP server listens on (an IP address, or a host name
+    /// resolved at startup).
     pub bind_address: String,
+    /// Listen port (`0` picks a free port).
     pub bind_port: u16,
     /// Forces every SFTP session to be read only.
     pub read_only: bool,
@@ -337,14 +422,18 @@ impl Default for SftpConfiguration {
     }
 }
 
+/// Automatic restart of crashed servers (`system.crash_detection`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrashDetection {
+    /// Restarts servers whose process exits without being stopped through the
+    /// daemon. Each server can also opt out in its own configuration.
     pub enabled: bool,
     /// Treats an exit code of 0 as a crash when the server was not stopped
-    /// through the daemon.
+    /// through the daemon. An out-of-memory kill is always a crash.
     pub detect_clean_exit_as_crash: bool,
-    /// Minimum time (seconds) between two automatic restarts.
+    /// Minimum time (seconds) between two automatic restarts: a server that
+    /// crashes again sooner is left offline, to avoid restart loops.
     pub timeout: u64,
 }
 
@@ -354,14 +443,20 @@ impl Default for CrashDetection {
     }
 }
 
+/// Backups (`system.backups`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Backups {
-    /// Write speed limit when creating a backup, in MiB/s (0 = unlimited).
+    /// Write speed limit when creating a backup, in MiB/s (0 = unlimited),
+    /// measured on the compressed archive.
     pub write_limit: u64,
-    /// `none`, `best_speed` or `best_compression`.
+    /// `none`, `best_speed` or `best_compression` (see
+    /// [`Backups::gzip_level`]). Also used for transfers and for archives
+    /// created through the file manager.
     pub compression_level: String,
-    /// Hosts the daemon is allowed to download backups from when restoring.
+    /// Hosts the daemon is allowed to download backups from when restoring a
+    /// remote (S3) backup. An entry matches the host itself and its
+    /// subdomains. Empty allows any host.
     pub restore_host_allowlist: Vec<String>,
     /// Deletes the local backups of a server when the server is deleted
     /// (unless the Panel asks to keep them with `?keep_backups=true`).
@@ -380,7 +475,9 @@ impl Default for Backups {
 }
 
 impl Backups {
-    /// Maps the textual compression level to a gzip level.
+    /// Maps the textual compression level to a gzip level: `none` = 0,
+    /// `best_compression` = 9, anything else (including `best_speed` and
+    /// unknown values) = 1.
     pub fn gzip_level(&self) -> u32 {
         match self.compression_level.as_str() {
             "none" => 0,
@@ -390,10 +487,13 @@ impl Backups {
     }
 }
 
+/// Server transfers between nodes (`system.transfers`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Transfers {
     /// Upload speed limit when transferring a server, in MiB/s (0 = unlimited).
+    /// Applied by the source node to the compressed archive it sends; the key
+    /// name comes from the Wings format.
     pub download_limit: u64,
 }
 
@@ -408,7 +508,10 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Writes the configuration to disk atomically with `0600` permissions.
+    /// Writes the configuration to disk atomically with `0600` permissions:
+    /// the content goes to a sibling file with the `.yml.tmp` extension, is
+    /// synced, then renamed over the target, so a crash leaves either the old
+    /// or the new file. Missing parent directories are created.
     pub fn save(&self, path: &Path) -> Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
@@ -434,7 +537,10 @@ impl Config {
         Ok(())
     }
 
-    /// Cleans up values that are commonly entered in a slightly wrong format.
+    /// Cleans up values that are commonly entered in a slightly wrong format,
+    /// and resets to their default the zero values that would make no sense
+    /// (intervals, timeouts, page size). Called after loading and on Panel
+    /// updates.
     pub fn normalize(&mut self) {
         self.remote = self.remote.trim().trim_end_matches('/').to_string();
         if self.app_name.trim().is_empty() {
@@ -455,6 +561,8 @@ impl Config {
     }
 
     /// Validates that the configuration contains what the daemon needs to boot.
+    /// Fatal problems are returned as an error; the `Ok` value lists
+    /// non-fatal warnings to log.
     pub fn validate(&self) -> Result<Vec<String>> {
         let mut warnings = Vec::new();
         if self.token.is_empty() || self.token_id.is_empty() {
@@ -494,23 +602,30 @@ impl Config {
         format!("Bearer {}.{}", self.token_id, self.token)
     }
 
+    /// Directory of the per-server installation logs.
     pub fn install_log_directory(&self) -> PathBuf {
         Path::new(&self.system.log_directory).join("install")
     }
 
+    /// Last known state of every server, used to restart servers that were
+    /// running when the node boots.
     pub fn states_file(&self) -> PathBuf {
         Path::new(&self.system.root_directory).join("states.json")
     }
 
+    /// Activity entries waiting to be sent to the Panel (one JSON object per
+    /// line).
     pub fn activity_file(&self) -> PathBuf {
         Path::new(&self.system.root_directory).join("activity.jsonl")
     }
 
+    /// Daemon log file.
     pub fn daemon_log_file(&self) -> PathBuf {
         Path::new(&self.system.log_directory).join("daemon.log")
     }
 
-    /// Returns a copy of the configuration with secrets masked.
+    /// Returns a copy of the configuration with secrets masked (node token and
+    /// registry passwords), for display by `config show` and `config get`.
     pub fn redacted(&self) -> Config {
         let mut c = self.clone();
         if !c.token.is_empty() {
@@ -558,6 +673,8 @@ mod secrets_tests {
     }
 }
 
+/// Keeps the first four characters followed by a fixed run of asterisks, so
+/// the secret can be recognised without revealing its length.
 fn mask(s: &str) -> String {
     if s.is_empty() {
         return String::new();
@@ -566,8 +683,9 @@ fn mask(s: &str) -> String {
     format!("{keep}{}", "*".repeat(12))
 }
 
-/// Ensures a key exists in a map using a default constructor. Small helper used
-/// by the `config set` command.
+/// Sets the dotted `key` (e.g. `api.port`) to `value` in a YAML document,
+/// creating missing intermediate mappings. Fails when an intermediate value
+/// exists but is not a mapping. Used by the `config set` command.
 pub fn yaml_set(root: &mut serde_yaml::Value, key: &str, value: serde_yaml::Value) -> Result<()> {
     let mut cur = root;
     let parts: Vec<&str> = key.split('.').collect();
@@ -589,7 +707,8 @@ pub fn yaml_set(root: &mut serde_yaml::Value, key: &str, value: serde_yaml::Valu
     Ok(())
 }
 
-/// Looks up a dotted key in a YAML document.
+/// Looks up a dotted key in a YAML document. Numeric parts index sequences
+/// (`allowed_mounts.0`).
 pub fn yaml_get<'a>(root: &'a serde_yaml::Value, key: &str) -> Option<&'a serde_yaml::Value> {
     let mut cur = root;
     for part in key.split('.') {
@@ -602,7 +721,10 @@ pub fn yaml_get<'a>(root: &'a serde_yaml::Value, key: &str) -> Option<&'a serde_
     Some(cur)
 }
 
-/// Converts loosely typed CLI input into the most appropriate YAML scalar.
+/// Converts loosely typed CLI input into the most appropriate YAML scalar
+/// (`8080` becomes a number, `true` a boolean). Input that does not parse,
+/// or parses as a mapping, is kept as a plain string; sequences (`[a, b]`)
+/// are accepted.
 pub fn parse_scalar(input: &str) -> serde_yaml::Value {
     serde_yaml::from_str::<serde_yaml::Value>(input)
         .ok()
@@ -615,9 +737,13 @@ pub fn parse_scalar(input: &str) -> serde_yaml::Value {
 #[serde(default)]
 pub struct RegistryConfiguration {
     pub username: String,
+    /// Secret: masked by [`Config::redacted`] and removed from
+    /// [`Config::as_json`].
     pub password: String,
 }
 
+/// Registry credentials keyed by registry host. A key is used for an image
+/// whose reference starts with it (e.g. `ghcr.io` for `ghcr.io/org/image`).
 pub type Registries = HashMap<String, RegistryConfiguration>;
 
 #[cfg(test)]

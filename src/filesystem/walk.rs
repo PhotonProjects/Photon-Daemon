@@ -6,6 +6,15 @@
 //! `getdents`; to keep the number of open descriptors bounded on very deep
 //! trees, the oldest directories are "evicted" (their remaining entries are
 //! buffered and the descriptor closed) and re-opened by name when needed.
+//!
+//! A re-open goes through each name from the closest open ancestor with
+//! `O_NOFOLLOW`, so it stays inside the tree; if a directory was renamed or
+//! replaced meanwhile, the walk may resume in a different directory or skip
+//! the rest of that subtree, which is acceptable for its users (usage
+//! accounting, archiving, recursive chown and delete).
+//!
+//! Entries that vanish during the walk are skipped silently; other errors
+//! abort it.
 
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -23,20 +32,30 @@ pub(crate) trait Visitor {
     /// Called for every entry (pre-order). `dir` is the directory containing
     /// the entry, `rel` the entry path relative to the walk base. Returning
     /// `true` for a directory descends into it.
+    ///
+    /// `kind` comes from `getdents` (or `fstatat` when the filesystem does not
+    /// report types) and may be stale by the time it is used; visitors acting
+    /// on the type re-check it or rely on `*at` calls failing safely.
     fn visit(&mut self, dir: BorrowedFd<'_>, name: &CStr, kind: FileType, rel: &[u8]) -> Result<bool>;
 
     /// Called once the content of a directory has been visited. `parent` is
-    /// the directory containing it.
+    /// the directory containing it. Never called for the walk base itself,
+    /// which lets `rm -rf` style visitors empty a directory while keeping it.
     fn leave(&mut self, _parent: BorrowedFd<'_>, _name: &CStr, _rel: &[u8]) -> Result<()> {
         Ok(())
     }
 }
 
+/// Where the remaining entries of a directory come from.
 enum Source {
+    /// Directory still open and read incrementally with `getdents`.
     Stream(Dir),
+    /// Evicted directory: its remaining entries were read into memory. `fd`
+    /// is `None` while evicted and set again once re-opened.
     Buffered { fd: Option<OwnedFd>, entries: std::vec::IntoIter<(CString, FileType)> },
 }
 
+/// A directory entry, borrowed from the stream or taken from the buffer.
 enum Item {
     Live(DirEntry),
     Saved(CString, FileType),
@@ -58,6 +77,7 @@ impl Item {
     }
 }
 
+/// One directory on the current path of the walk.
 struct Frame {
     /// Name of the directory inside its parent (empty for the base).
     name: CString,
@@ -147,6 +167,8 @@ fn reopen(frames: &mut [Frame], idx: usize) -> rustix::io::Result<()> {
 pub(crate) fn walk<V: Visitor + ?Sized>(start: OwnedFd, rel: &mut Vec<u8>, visitor: &mut V) -> Result<()> {
     let mut frames =
         vec![Frame { name: CString::default(), rel_len: rel.len(), src: Source::Stream(Dir::new(start)?) }];
+    // Number of frames currently holding a descriptor (bounded by
+    // `MAX_OPEN_DIRS`, plus the temporary ones used by `reopen`).
     let mut open = 1usize;
 
     while let Some(top) = frames.len().checked_sub(1) {
@@ -164,6 +186,8 @@ pub(crate) fn walk<V: Visitor + ?Sized>(start: OwnedFd, rel: &mut Vec<u8>, visit
         let item = match frames[top].next_item() {
             Some(Ok(item)) => item,
             Some(Err(err)) => return Err(err.into()),
+            // Directory exhausted: pop it and call `leave` from its parent,
+            // which may need to be re-opened first.
             None => {
                 let Some(Frame { name, rel_len, src }) = frames.pop() else { break };
                 let was_open = match &src {
@@ -204,6 +228,7 @@ pub(crate) fn walk<V: Visitor + ?Sized>(start: OwnedFd, rel: &mut Vec<u8>, visit
         let child = {
             let Some(dir) = frames[top].fd() else { continue };
             let mut kind = item.kind();
+            // Some filesystems do not fill `d_type` (`DT_UNKNOWN`).
             if kind == FileType::Unknown {
                 match rfs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(st) => kind = FileType::from_raw_mode(st.st_mode),
@@ -221,6 +246,8 @@ pub(crate) fn walk<V: Visitor + ?Sized>(start: OwnedFd, rel: &mut Vec<u8>, visit
             }
         };
 
+        // Evict the shallowest open frame, never the base (index 0, the
+        // anchor of every re-open) nor the current directory (`top`).
         if open >= MAX_OPEN_DIRS
             && let Some(victim) = (1..top).find(|&i| frames[i].is_open())
         {

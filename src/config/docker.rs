@@ -1,4 +1,10 @@
-//! Docker related configuration.
+//! Docker related configuration (`docker`).
+//!
+//! Container settings apply to containers created after the change (each
+//! server start recreates its container). The network creation settings
+//! (driver, subnets, MTU, ICC...) are only used when the daemon creates its
+//! Docker network, which happens once: an existing network is never
+//! modified.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -6,24 +12,31 @@ use serde::{Deserialize, Serialize};
 
 use super::Registries;
 
+/// Docker daemon connection and container settings (`docker`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockerConfiguration {
-    /// Docker endpoint. Only local unix sockets are supported.
+    /// Docker endpoint. Only local unix sockets are supported; the
+    /// `unix://` prefix is optional.
     pub socket: String,
     pub network: DockerNetworkConfiguration,
-    /// Domain name set on server containers.
+    /// Domain name set on server containers (empty = none).
     pub domainname: String,
     /// Credentials for private registries, keyed by registry host.
     pub registries: Registries,
-    /// Size of the `/tmp` tmpfs mounted in containers, in MiB.
+    /// Size of the `/tmp` tmpfs mounted in server and installer containers,
+    /// in MiB (values below 1 count as 1).
     pub tmpfs_size: u64,
-    /// Maximum number of processes per container (0 = unlimited).
+    /// Maximum number of processes per container (0 = unlimited). Installer
+    /// containers get at least 512 when a limit is set.
     pub container_pid_limit: i64,
     pub installer_limits: InstallerLimits,
     pub overhead: Overhead,
     /// Kept for compatibility; Photon always uses the lightest inspect calls.
     pub use_performant_inspect: bool,
+    /// Docker `userns_mode` of server and installer containers (e.g. `host`
+    /// to opt out of daemon-wide user namespace remapping). Empty keeps the
+    /// Docker default.
     pub userns_mode: String,
     pub log_config: ContainerLogConfig,
     /// Reads resource usage from cgroups v2 directly instead of the Docker
@@ -58,19 +71,32 @@ impl DockerConfiguration {
     }
 }
 
+/// Docker network of the servers (`docker.network`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockerNetworkConfiguration {
     /// IP of the docker network interface on the host, used for allocations
     /// bound to `127.0.0.1` and for `{{config.docker.interface}}`.
+    /// Overwritten at startup with the IPv4 gateway of the network.
     pub interface: String,
+    /// DNS servers given to server and installer containers.
     pub dns: Vec<String>,
+    /// Name of the Docker network created by the daemon (bridge `photon0`).
     pub name: String,
+    /// Accepted for compatibility with panel-generated configurations; not
+    /// used.
     pub ispn: bool,
+    /// Docker network driver. Bridge options (ICC, MTU, masquerading, bridge
+    /// name) are not sent for the `host`, `overlay` and `weavemesh` drivers.
     pub driver: String,
+    /// Network mode of server and installer containers; empty means the
+    /// network `name`.
     pub network_mode: String,
+    /// Creates an internal network: containers get no outbound access.
     pub is_internal: bool,
+    /// Allows containers on the network to reach each other.
     pub enable_icc: bool,
+    /// MTU of the network, in bytes.
     pub network_mtu: u32,
     pub interfaces: NetworkInterfaces,
 }
@@ -99,10 +125,13 @@ impl DockerNetworkConfiguration {
     }
 }
 
+/// Address ranges of the Docker network.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkInterfaces {
     pub v4: NetworkInterface,
+    /// An empty `subnet` disables IPv6. If the network cannot be created with
+    /// IPv6 (disabled on the host), it is created with IPv4 only.
     pub v6: NetworkInterface,
 }
 
@@ -115,19 +144,28 @@ impl Default for NetworkInterfaces {
     }
 }
 
+/// One IPAM range of the Docker network.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkInterface {
+    /// Subnet in CIDR notation.
     pub subnet: String,
+    /// Gateway address, which is the host side of the bridge.
     pub gateway: String,
 }
 
+/// Resources of installation containers (`docker.installer_limits`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InstallerLimits {
-    /// Memory limit of installation containers, in MiB.
+    /// Memory limit of installation containers, in MiB. Acts as a floor: the
+    /// installer gets the larger of this value and the server's own memory
+    /// limit, so a server without a memory limit installs with this one.
+    /// With `0`, the server's limit is used as is.
     pub memory: i64,
-    /// CPU limit of installation containers, in percent of one core.
+    /// CPU limit of installation containers, in percent of one core. Also a
+    /// floor over the server's own limit; servers without a CPU limit install
+    /// without one.
     pub cpu: i64,
 }
 
@@ -142,11 +180,16 @@ impl Default for InstallerLimits {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Overhead {
+    /// Uses `multipliers` and `default_multiplier` instead of the built-in
+    /// tiers (x1.15 up to 2048 MiB, x1.10 up to 4096 MiB, x1.05 above).
     #[serde(rename = "override")]
     pub override_: bool,
+    /// Multiplier used when `override` is set and no `multipliers` entry
+    /// covers the server's memory limit.
     pub default_multiplier: f64,
     /// Map of "memory limit (MiB) up to which the multiplier applies" to the
-    /// multiplier itself.
+    /// multiplier itself. Entries are tried in ascending order of limit; the
+    /// first one at or above the server's limit wins.
     pub multipliers: BTreeMap<i64, f64>,
 }
 
@@ -157,6 +200,8 @@ impl Default for Overhead {
 }
 
 impl Overhead {
+    /// Factor applied to a server memory limit of `memory_mib` MiB to obtain
+    /// the container limit.
     pub fn multiplier(&self, memory_mib: i64) -> f64 {
         if !self.override_ {
             return if memory_mib <= 2048 {
@@ -175,11 +220,20 @@ impl Overhead {
     }
 }
 
+/// Docker logging driver of server and installer containers
+/// (`docker.log_config`).
+///
+/// The default keeps a single 5 MB file with the `local` driver, in
+/// non-blocking mode so that a slow log driver never stalls the game server.
+/// Console history is read back with `docker logs`, so the driver must
+/// support reading (`local`, `json-file`, `journald`...).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContainerLogConfig {
+    /// Driver name (`type` in the file).
     #[serde(rename = "type")]
     pub kind: String,
+    /// Driver options, passed to Docker as is.
     pub config: HashMap<String, String>,
 }
 

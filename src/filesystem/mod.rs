@@ -9,9 +9,22 @@
 //!
 //! "Server paths" are strings relative to the root. A leading `/` is allowed
 //! and refers to the root itself (what users see in the file manager).
-
-// The API is consumed by modules that are still being wired up; test builds
-// keep dead code detection enabled.
+//!
+//! Public async methods normalise the path with [`clean`] (which also rejects
+//! lexical `..` escapes), check the egg denylist for operations that modify
+//! files and then run the actual work on the blocking pool through [`Inner`].
+//! The root directory is re-opened for every operation, so a root deleted
+//! and recreated by a reinstall is picked up without any cached descriptor
+//! going stale.
+//!
+//! Disk usage is tracked in a cached counter (bytes): a full tree walk sets
+//! it (see [`Filesystem::disk_usage`]) and every write or delete performed by
+//! the daemon adjusts it in between, so quota checks never need a walk on the
+//! hot path. Changes made by the server process itself are only seen by the
+//! next walk.
+//!
+//! The denylist is matched against the requested server path, lexically: it
+//! does not see through symlinks or hard links that point at a denied file.
 
 pub mod archive;
 mod error;
@@ -53,16 +66,23 @@ const IO_BUFFER_SIZE: usize = 128 * 1024;
 /// Maximum number of `name copy N.ext` candidates tried by [`Filesystem::copy`].
 const MAX_COPY_ATTEMPTS: usize = 1000;
 
-/// Options for [`Filesystem::open`].
+/// Options for [`Filesystem::open`], modelled on [`std::fs::OpenOptions`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OpenOptions {
     pub read: bool,
     pub write: bool,
+    /// Creates the file when missing. Ignored unless `write` or `append` is set.
     pub create: bool,
+    /// Fails with [`FsError::Exists`] when the entry already exists (even a
+    /// symlink). Ignored unless `write` or `append` is set.
     pub create_new: bool,
+    /// Empties an existing file. Done with `ftruncate` after the open (not
+    /// `O_TRUNC`) so the freed bytes can be subtracted from the cached usage.
     pub truncate: bool,
     pub append: bool,
-    /// Mode applied when the file is created.
+    /// Permission bits applied when the file is created (masked with `0o777`
+    /// and set with `fchmod`, so the umask does not apply). When `None`, the
+    /// file is created with `0o644` minus the process umask.
     pub mode: Option<u32>,
 }
 
@@ -76,14 +96,19 @@ pub struct Filesystem {
 /// Shared state; blocking operations are implemented on it so that they can
 /// run in `spawn_blocking` closures owning an `Arc<Inner>`.
 pub(crate) struct Inner {
+    /// Absolute host path of the server root (trusted, may be a symlink).
     root: PathBuf,
+    /// Quota in bytes; `0` or a negative value means unlimited.
     disk_limit: AtomicI64,
+    /// Cached usage in bytes: replaced by each usage walk and adjusted with
+    /// [`Inner::add_usage`] in between. Never negative.
     disk_used: AtomicI64,
     /// Monotonic time (see [`monotonic_ns`]) of the last completed usage walk,
     /// `0` when usage was never computed.
     usage_checked: AtomicU64,
     /// Held while a usage walk runs so that only one runs at a time.
     usage_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Compiled egg denylist, `None` when the egg defines no pattern.
     denylist: RwLock<Option<Arc<Gitignore>>>,
     /// Forces the userspace resolver (used by tests to cover the fallback).
     userspace_resolver: AtomicBool,
@@ -118,14 +143,19 @@ impl Filesystem {
         blocking(move || inner.ensure_root()).await
     }
 
+    /// Changes the quota (bytes, `0` or negative means unlimited). Takes effect
+    /// on the next quota check, including writes already in progress.
     pub fn set_disk_limit(&self, bytes: i64) {
         self.inner.disk_limit.store(bytes, Ordering::Relaxed);
     }
 
+    /// Current quota in bytes (`0` or negative means unlimited).
     pub fn disk_limit(&self) -> i64 {
         self.inner.disk_limit.load(Ordering::Relaxed)
     }
 
+    /// Replaces the denylist patterns (e.g. after the Panel changed the egg).
+    /// Invalid patterns are logged and skipped.
     pub fn set_denylist(&self, patterns: &[String]) {
         let list = build_denylist(patterns);
         *self.inner.denylist.write().unwrap_or_else(|e| e.into_inner()) = list;
@@ -169,7 +199,10 @@ impl Filesystem {
         .await
     }
 
-    /// Returns `Err(FsError::DiskSpace)` when the server exceeds its quota.
+    /// Returns `Err(FsError::DiskSpace)` when the usage has reached the quota.
+    /// A coarse pre-check for operations whose final size is unknown
+    /// (uploads, compress, decompress...); the bytes are then checked as they
+    /// are written.
     pub async fn has_space_available(&self, allow_stale: bool) -> Result<()> {
         let limit = self.disk_limit();
         if limit <= 0 {
@@ -179,11 +212,16 @@ impl Filesystem {
     }
 
     /// Returns `Err(FsError::DiskSpace)` when `extra` bytes would not fit.
+    /// Only compares against the cached usage (never walks the tree), so
+    /// callers that need an accurate answer refresh it with
+    /// [`Filesystem::disk_usage`] first.
     pub fn has_space_for(&self, extra: i64) -> Result<()> {
         self.inner.has_space_for(extra)
     }
 
     /// Adjusts the cached usage after a write/delete performed by the daemon.
+    /// `delta` is in bytes (negative when space is freed); the result is
+    /// clamped at `0`.
     pub fn add_usage(&self, delta: i64) {
         self.inner.add_usage(delta);
     }
@@ -194,6 +232,9 @@ impl Filesystem {
         clean(path)
     }
 
+    /// Metadata of a path. A final symlink is described itself (`lstat`),
+    /// with `directory`/`file` reflecting its target when the target resolves
+    /// inside the root.
     pub async fn stat(&self, path: &str) -> Result<FileStat> {
         let rel = clean(path)?;
         let inner = Arc::clone(&self.inner);
@@ -207,7 +248,8 @@ impl Filesystem {
         blocking(move || inner.list(&rel)).await
     }
 
-    /// Opens a regular file for reading.
+    /// Opens a regular file for reading. Symlinks are followed while they stay
+    /// inside the root; the returned stat describes the opened file.
     pub async fn open_read(&self, path: &str) -> Result<(tokio::fs::File, FileStat)> {
         let rel = clean(path)?;
         let inner = Arc::clone(&self.inner);
@@ -218,6 +260,10 @@ impl Filesystem {
     /// Writes (create or truncate) a file from a stream, creating parent
     /// directories, enforcing the disk quota while writing and the denylist,
     /// and fixing ownership. Returns the number of bytes written.
+    ///
+    /// The write is not atomic: an existing file is truncated before the new
+    /// content is streamed, and left empty if the stream or the quota check
+    /// fails. A file created by the call is removed on failure.
     pub async fn write_file<R: AsyncRead + Unpin + Send>(&self, path: &str, reader: R) -> Result<u64> {
         self.write_file_impl(path, reader, true).await
     }
@@ -259,6 +305,9 @@ impl Filesystem {
                     break;
                 }
                 let len = to_i64(n as u64);
+                // Checked before every chunk against the shared cached usage,
+                // so concurrent writers to the same server cannot overshoot
+                // the quota by more than one buffer each.
                 self.inner.has_space_for(len)?;
                 file.write_all(&buf[..n]).await.map_err(FsError::from_io)?;
                 self.inner.add_usage(len);
@@ -276,6 +325,9 @@ impl Filesystem {
                 Ok(())
             });
             let _ = cleanup.await;
+            // Every byte written by this call is gone (file removed or
+            // emptied). The previous size of a truncated file was already
+            // subtracted by `open_for_write`.
             self.inner.add_usage(-to_i64(written));
             return Err(err);
         }
@@ -310,7 +362,9 @@ impl Filesystem {
         blocking(move || inner.rename(&from, &to)).await
     }
 
-    /// Copies a file next to itself (`name copy.ext`, `name copy 2.ext`...).
+    /// Copies a file next to itself (`name copy.ext`, `name copy 1.ext`...).
+    /// A symlink is followed (inside the root) and its target's content is
+    /// copied. The whole size must fit in the quota before copying starts.
     pub async fn copy(&self, path: &str) -> Result<()> {
         let rel = clean(path)?;
         if rel.is_empty() {
@@ -324,6 +378,7 @@ impl Filesystem {
     }
 
     /// Deletes a file or a directory recursively. Refuses to delete the root.
+    /// A final symlink is removed itself, never its target.
     pub async fn delete(&self, path: &str) -> Result<()> {
         let rel = clean(path)?;
         if rel.is_empty() {
@@ -336,7 +391,8 @@ impl Filesystem {
         blocking(move || inner.delete(&rel)).await
     }
 
-    /// Changes the permission bits of a file or directory.
+    /// Changes the permission bits of a file or directory. `mode` is masked
+    /// with `0o7777`. A final symlink is left untouched (no-op).
     pub async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
         let rel = clean(path)?;
         if self.inner.is_denied(&rel) {
@@ -346,21 +402,26 @@ impl Filesystem {
         blocking(move || inner.chmod(&rel, mode)).await
     }
 
-    /// Recursively changes ownership to the configured uid/gid.
+    /// Recursively changes ownership to the configured uid/gid, never
+    /// following symlinks (links themselves are re-owned).
     pub async fn chown_recursive(&self, path: &str) -> Result<()> {
         let rel = clean(path)?;
         let inner = Arc::clone(&self.inner);
         blocking(move || inner.chown_recursive(&rel)).await
     }
 
-    /// Removes everything inside the root, keeping the root itself.
+    /// Removes everything inside the root, keeping the root itself, and resets
+    /// the cached usage to `0`. The denylist is not applied. A missing root is
+    /// not an error.
     pub async fn truncate_root(&self) -> Result<()> {
         let inner = Arc::clone(&self.inner);
         blocking(move || inner.truncate_root()).await
     }
 
     /// Creates `archive-<date>.tar.gz` in `dir` containing `files` (relative
-    /// to `dir`) and returns its stat.
+    /// to `dir`; the whole of `dir` when empty) and returns its stat. The
+    /// archive counts against the quota as it is written and is removed if
+    /// the operation fails.
     pub async fn compress(&self, dir: &str, files: &[String]) -> Result<FileStat> {
         let dir = clean(dir)?;
         self.has_space_available(true).await?;
@@ -371,6 +432,10 @@ impl Filesystem {
 
     /// Extracts the archive `file` (zip, tar, tar.gz, tar.bz2, tar.xz,
     /// tar.zst, gz, ...) located in `dir` into `dir`.
+    ///
+    /// Unsafe, denylisted or conflicting entries are skipped; a quota or I/O
+    /// error aborts the extraction and leaves the entries already extracted
+    /// in place.
     pub async fn decompress(&self, dir: &str, file: &str) -> Result<()> {
         let dir = clean(dir)?;
         let file = clean(&format!("{dir}/{file}"))?;
@@ -430,10 +495,13 @@ impl Filesystem {
 }
 
 impl Inner {
+    /// Opens a fresh descriptor of the root. Fails with
+    /// [`FsError::NotFound`] when the server directory does not exist.
     fn open_root(&self) -> Result<Root> {
         Root::open(&self.root, self.userspace_resolver.load(Ordering::Relaxed))
     }
 
+    /// See [`Filesystem::has_space_for`].
     pub(crate) fn has_space_for(&self, extra: i64) -> Result<()> {
         let limit = self.disk_limit.load(Ordering::Relaxed);
         if limit <= 0 {
@@ -443,6 +511,9 @@ impl Inner {
         if used.saturating_add(extra) > limit { Err(FsError::DiskSpace) } else { Ok(()) }
     }
 
+    /// See [`Filesystem::add_usage`]. A compare-and-swap loop rather than
+    /// `fetch_add` so that the value saturates and never drops below `0`
+    /// (deltas computed before a usage walk may be applied after it).
     pub(crate) fn add_usage(&self, delta: i64) {
         let mut current = self.disk_used.load(Ordering::Relaxed);
         loop {
@@ -454,6 +525,9 @@ impl Inner {
         }
     }
 
+    /// Returns the cached usage when it can be served without a walk: it was
+    /// computed at least once and is either younger than `interval` or
+    /// `allow_stale` is set.
     fn fresh_usage(&self, allow_stale: bool, interval: Duration) -> Option<i64> {
         let checked = self.usage_checked.load(Ordering::Acquire);
         if checked == 0 {
@@ -499,6 +573,10 @@ impl Inner {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(FsError::from_io(err)),
         }
+        // `O_NOFOLLOW`: if something replaced the new directory with a
+        // symlink in the meantime, fail instead of re-owning its target. The
+        // explicit `fchmod` makes the mode independent of the umask; only the
+        // configured owner may enter a server root.
         let fd = rfs::open(
             &self.root,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -509,6 +587,9 @@ impl Inner {
         Ok(())
     }
 
+    /// Walks the whole tree and sums the apparent size (`st_size`, not
+    /// allocated blocks) of regular files and symlinks. Hard links are counted
+    /// once per name. A missing root counts as empty.
     fn compute_usage(&self) -> Result<i64> {
         let root = match self.open_root() {
             Ok(root) => root,
@@ -546,6 +627,7 @@ impl Inner {
             let dirfd = dir.fd()?;
             let st = match stat_at(dirfd, name, false) {
                 Ok(st) => st,
+                // Removed between `getdents` and `statx` (running server).
                 Err(Errno::NOENT) => continue,
                 Err(err) => return Err(err.into()),
             };
@@ -578,11 +660,18 @@ impl Inner {
 
     /// Opens (truncating) or creates the file written by `write_file`.
     /// Returns the file and whether it was created.
+    ///
+    /// An existing file is opened through its path (a final symlink is
+    /// followed inside the root), a missing one is created with `O_EXCL` in
+    /// the parent directory. Truncation subtracts the old size from the
+    /// cached usage.
     fn open_for_write(&self, rel: &str) -> Result<(File, bool)> {
         let root = self.open_root()?;
         let owner = Owner::from_config();
         let (parent, name) = split_parent(rel);
         let dir = root.mkdir_all(parent, owner)?;
+        // Open and create race with other writers: retry a few times when the
+        // entry appears or disappears between the two steps.
         for _ in 0..3 {
             match open_regular(Lookup::Follow(&root, rel), OFlags::WRONLY) {
                 Ok((fd, st)) => {
@@ -616,6 +705,8 @@ impl Inner {
         }
         let Ok(root) = self.open_root() else { return };
         let Ok((dir, name)) = root.parent(rel) else { return };
+        // Only unlink the entry if it is still the inode we created: it may
+        // have been replaced since.
         if let (Ok(ours), Ok(entry)) = (stat_fd(file.as_fd()), stat_at(dir.as_fd(), name, false))
             && ours.dev == entry.dev
             && ours.ino == entry.ino
@@ -636,14 +727,20 @@ impl Inner {
         if from == to {
             return Ok(());
         }
+        // Lexical check for a clear error message; a move into a subdirectory
+        // reached through a symlink is refused by the kernel (`EINVAL`).
         if to.strip_prefix(from).is_some_and(|rest| rest.starts_with('/')) {
             return Err(FsError::BadRequest("cannot move a directory inside itself".into()));
         }
         let (to_parent, to_name) = split_parent(to);
         let to_dir = root.mkdir_all(to_parent, Owner::from_config())?;
+        // Both sides are `*at` calls on resolved parents: a final symlink is
+        // moved itself, never followed.
         match rfs::renameat_with(&from_dir, from_name, &to_dir, to_name, RenameFlags::NOREPLACE) {
             Ok(()) => Ok(()),
-            // Filesystems without RENAME_NOREPLACE support.
+            // Filesystems without RENAME_NOREPLACE support. The existence
+            // check below is not atomic with the rename, so an entry created
+            // concurrently at `to` may be replaced.
             Err(Errno::INVAL | Errno::NOSYS) => {
                 if stat_at(to_dir.as_fd(), to_name, false).is_ok() {
                     return Err(FsError::Exists);
@@ -685,6 +782,7 @@ impl Inner {
         match io::copy(&mut src, &mut dst) {
             Ok(copied) => {
                 self.add_usage(to_i64(copied));
+                // Permission bits only: setuid/setgid/sticky are not copied.
                 rfs::fchmod(&dst, Mode::from_raw_mode(st.st_mode & 0o777))?;
                 Owner::from_config().apply_fd(dst.as_fd());
                 Ok(())
@@ -703,6 +801,8 @@ impl Inner {
         let freed = match st.kind() {
             FileType::Directory => remove_tree(dir.as_fd(), name)?,
             kind => {
+                // Only regular files and symlinks are counted by the usage
+                // walk, so only they free accounted bytes.
                 rfs::unlinkat(&dir, name, AtFlags::empty())?;
                 if matches!(kind, FileType::RegularFile | FileType::Symlink) { st.size } else { 0 }
             }
@@ -713,6 +813,8 @@ impl Inner {
 
     fn chmod(&self, rel: &str, mode: u32) -> Result<()> {
         let root = self.open_root()?;
+        // An `O_PATH | O_NOFOLLOW` handle on the entry itself: nothing is
+        // opened for real (FIFOs, devices) and a final symlink is not followed.
         let handle = if rel.is_empty() {
             root.resolve("", OFlags::PATH | OFlags::DIRECTORY, Mode::empty())?
         } else {
@@ -784,6 +886,8 @@ impl Inner {
         let root = self.open_root()?;
         let (dir, name) = root.parent(rel)?;
         let owner = Owner::from_config();
+        // Applied to newly created files only: an explicit mode bypasses the
+        // umask, and the file is given to the configured owner.
         let created = |fd: rustix::fd::OwnedFd| -> Result<File> {
             if opts.mode.is_some() {
                 rfs::fchmod(&fd, Mode::from_raw_mode(mode))?;
@@ -794,6 +898,7 @@ impl Inner {
         if create && opts.create_new {
             return created(create_new(dir.as_fd(), name, access, mode)?);
         }
+        // Same open-or-create race handling as `open_for_write`.
         for _ in 0..3 {
             match open_regular(Lookup::Follow(&root, rel), access) {
                 Ok((fd, st)) => {
@@ -861,6 +966,10 @@ impl Inner {
     }
 
     fn symlink(&self, target: &str, link: &str) -> Result<()> {
+        // The target is normalised as a server path (rejecting lexical escapes)
+        // and stored relative to the link's directory, so the link resolves to
+        // the same file on the host and inside the container, where the root
+        // is mounted elsewhere.
         let (link_dir, link_name) = split_parent(link);
         let absolute = if target.starts_with('/') { clean(target)? } else { clean(&format!("{link_dir}/{target}"))? };
         let relative = relative_path(link_dir, &absolute);
@@ -974,6 +1083,8 @@ impl Visitor for UsageCounter {
         match kind {
             FileType::Directory => Ok(true),
             FileType::RegularFile | FileType::Symlink => {
+                // The entry may have been replaced since `getdents` reported
+                // its type: only count it if it still is a file or a link.
                 match rfs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(st)
                         if matches!(FileType::from_raw_mode(st.st_mode), FileType::RegularFile | FileType::Symlink) =>
@@ -1004,7 +1115,8 @@ impl Visitor for Chowner {
     }
 }
 
-/// Runs a blocking closure on the blocking thread pool.
+/// Runs a blocking closure on the blocking thread pool. A panic in the
+/// closure is reported as an I/O error instead of being propagated.
 async fn blocking<T, F>(f: F) -> Result<T>
 where
     F: FnOnce() -> Result<T> + Send + 'static,
@@ -1044,6 +1156,10 @@ pub(crate) fn clean(path: &str) -> Result<String> {
     Ok(out)
 }
 
+/// Compiles the egg denylist. Each element may hold several newline separated
+/// gitignore patterns, matched against server paths relative to the root.
+/// Returns `None` when there is no pattern at all, so that `is_denied` can
+/// skip matching; invalid patterns are logged and ignored.
 fn build_denylist(patterns: &[String]) -> Option<Arc<Gitignore>> {
     if patterns.iter().all(|p| p.trim().is_empty()) {
         return None;
@@ -1070,6 +1186,8 @@ fn copy_name(name: &str, attempt: usize) -> String {
     if attempt == 0 { format!("{stem} copy{ext}") } else { format!("{stem} copy {attempt}{ext}") }
 }
 
+/// Splits `name` into its stem and its extension (dot included, empty when
+/// there is none), keeping compound `.tar.*` extensions together.
 fn split_extension(name: &str) -> (&str, &str) {
     // A leading dot marks a hidden file, not an extension.
     let skip = usize::from(name.starts_with('.'));
@@ -1102,6 +1220,8 @@ fn stat_size(st: &rfs::Stat) -> u64 {
     u64::try_from(st.st_size).unwrap_or(0)
 }
 
+/// Converts a byte count to the signed type used by the usage counters,
+/// saturating at `i64::MAX`.
 pub(crate) fn to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
