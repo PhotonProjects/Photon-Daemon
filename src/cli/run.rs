@@ -35,7 +35,12 @@ pub fn run(cli: &Cli) -> Result<()> {
         .thread_name("photon")
         .build()
         .context("unable to build the async runtime")?;
-    runtime.block_on(boot(cli))
+    let res = runtime.block_on(boot(cli));
+    // Dropping the runtime would wait for every blocking job (backup archive,
+    // restore, permission scan...) to finish, past the service manager's
+    // stop timeout.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    res
 }
 
 async fn boot(cli: &Cli) -> Result<()> {
