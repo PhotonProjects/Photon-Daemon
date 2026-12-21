@@ -63,6 +63,9 @@ pub struct Server {
     resources: Mutex<ResourceUsage>,
     /// Serialises start/stop/restart actions.
     power_lock: tokio::sync::Mutex<()>,
+    /// Cancelled to abort the start in progress (kill, install, restore,
+    /// transfer). Replaced by every start/restart.
+    start_cancel: Mutex<CancellationToken>,
     stdin: tokio::sync::Mutex<Option<Stdin>>,
     installing: AtomicBool,
     transferring: AtomicBool,
@@ -107,6 +110,7 @@ impl Server {
             state: watch::channel(ProcessState::Offline).0,
             resources: Mutex::new(ResourceUsage::default()),
             power_lock: tokio::sync::Mutex::new(()),
+            start_cancel: Mutex::new(CancellationToken::new()),
             stdin: tokio::sync::Mutex::new(None),
             installing: AtomicBool::new(false),
             transferring: AtomicBool::new(false),
@@ -138,6 +142,7 @@ impl Server {
             state: watch::channel(ProcessState::Offline).0,
             resources: Mutex::new(ResourceUsage::default()),
             power_lock: tokio::sync::Mutex::new(()),
+            start_cancel: Mutex::new(CancellationToken::new()),
             stdin: tokio::sync::Mutex::new(None),
             installing: AtomicBool::new(false),
             transferring: AtomicBool::new(false),
@@ -216,6 +221,11 @@ impl Server {
 
     pub fn set_restoring(&self, v: bool) {
         self.restoring.store(v, Ordering::Release);
+    }
+
+    /// Marks the server as restoring. Returns false if it already was.
+    pub fn begin_restoring(&self) -> bool {
+        !self.restoring.swap(true, Ordering::AcqRel)
     }
 
     /// Describes why the server cannot be manipulated right now, if any.
@@ -308,9 +318,11 @@ impl Server {
             events::revoke(events::Revocation { user: None, servers: vec![self.uuid.clone()], jtis: vec![] });
             if self.state() != ProcessState::Offline {
                 tracing::info!(server = %self.uuid, "server has been suspended, stopping it");
+                self.cancel_start();
                 let me = self.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = me.clone().power_action_boxed(PowerAction::Stop, None).await {
+                    let wait = Some(std::time::Duration::from_secs(120));
+                    if let Err(e) = me.clone().power_action_boxed(PowerAction::Stop, wait).await {
                         tracing::warn!(server = %me.uuid, error = %e, "unable to stop suspended server");
                     }
                 });

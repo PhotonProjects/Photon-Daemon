@@ -20,7 +20,7 @@ use super::Server;
 /// Separates the header of an installation log from the script output.
 pub const OUTPUT_MARKER: &str = "| Output\n";
 use crate::config;
-use crate::environment::{ProcessState, container, docker};
+use crate::environment::{container, docker};
 use crate::events::Event;
 use crate::utils::Defer;
 
@@ -61,11 +61,10 @@ impl Server {
         let client = self.client()?.clone();
         self.sync().await?;
 
-        if self.state() != ProcessState::Offline {
-            self.install_output("Stopping the server before installation...");
-            self.stop().await?;
-            self.wait_for_stop(Duration::from_secs(120), true).await?;
-        }
+        self.stop_for_exclusive(Duration::from_secs(120), || {
+            self.install_output("Stopping the server before installation...")
+        })
+        .await?;
         self.fs.ensure_root().await?;
 
         let script =

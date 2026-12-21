@@ -130,19 +130,29 @@ impl Manager {
                 if let Err(e) = s.fs.ensure_root().await {
                     tracing::warn!(server = %s.uuid(), error = %e, "unable to create server data directory");
                 }
+                // Serialised with power actions requested meanwhile, which
+                // may already have taken care of the server.
+                let guard = s.power_lock.lock().await;
+                if s.state() != ProcessState::Offline || s.busy_reason().is_some() {
+                    return;
+                }
                 let running = s.container_running().await;
                 if running {
+                    let attached = s.reattach().await;
+                    drop(guard);
                     if s.is_suspended() {
                         tracing::info!(server = %s.uuid(), "server is suspended but running, stopping it");
-                        let _ = s.reattach().await;
                         let _ = s.handle_power_action(super::PowerAction::Stop, Some(Duration::from_secs(10))).await;
                         return;
                     }
-                    tracing::info!(server = %s.uuid(), "detected running server container, re-attaching");
-                    if let Err(e) = s.reattach().await {
-                        tracing::error!(server = %s.uuid(), error = format!("{e:#}"), "unable to re-attach to server container");
+                    match attached {
+                        Ok(()) => tracing::info!(server = %s.uuid(), "re-attached to the running server container"),
+                        Err(e) => {
+                            tracing::error!(server = %s.uuid(), error = format!("{e:#}"), "unable to re-attach to server container")
+                        }
                     }
                 } else if prev.is_active() && !s.is_suspended() {
+                    drop(guard);
                     tracing::info!(server = %s.uuid(), state = %prev, "server was running before the daemon stopped, starting it");
                     if let Err(e) = s.handle_power_action(super::PowerAction::Start, Some(Duration::from_secs(30))).await {
                         tracing::error!(server = %s.uuid(), error = %e, "unable to start server");

@@ -15,6 +15,7 @@ use bollard::query_parameters::{
 use futures_util::StreamExt;
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
 
 use super::Server;
 use crate::config;
@@ -52,6 +53,8 @@ pub enum PowerError {
     Busy(&'static str),
     #[error("not enough disk space available to start the server")]
     DiskSpace,
+    #[error("the server start was aborted")]
+    Aborted,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -60,6 +63,9 @@ pub enum PowerError {
 const RESTART_STOP_TIMEOUT: Duration = Duration::from_secs(600);
 /// Maximum time a start request waits for a stopping server to exit.
 const START_WHILE_STOPPING_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum time an install, restore or transfer waits for the power action
+/// in progress to finish.
+const EXCLUSIVE_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Server {
     /// Executes a power action. `wait` is how long to wait for a concurrent
@@ -79,6 +85,10 @@ impl Server {
             None => self.power_lock.try_lock().map_err(|_| PowerError::Locked)?,
             Some(d) => tokio::time::timeout(d, self.power_lock.lock()).await.map_err(|_| PowerError::Locked)?,
         };
+        // An install, restore or transfer may have begun while waiting.
+        if let Some(reason) = self.busy_reason() {
+            return Err(PowerError::Busy(reason));
+        }
         tracing::info!(server = %self.uuid, action = action.as_str(), "processing power action");
         match action {
             PowerAction::Start => {
@@ -87,21 +97,71 @@ impl Server {
                 if self.state() == ProcessState::Stopping {
                     self.wait_for_stop(wait.unwrap_or(START_WHILE_STOPPING_TIMEOUT), false).await?;
                 }
-                if self.state() != ProcessState::Offline {
+                if self.state() != ProcessState::Offline || self.adopt_running_container().await? {
                     return Ok(());
                 }
+                let token = self.new_start_token();
                 self.on_before_start().await?;
-                self.start_container().await
+                self.start_container(&token).await
             }
             PowerAction::Stop => self.stop().await.map_err(PowerError::Other),
             PowerAction::Restart => {
+                // Created first so that a kill during the stop phase also
+                // cancels the start that follows.
+                let token = self.new_start_token();
+                self.adopt_running_container().await?;
                 self.stop().await?;
                 self.wait_for_stop(RESTART_STOP_TIMEOUT, true).await?;
                 self.on_before_start().await?;
-                self.start_container().await
+                self.start_container(&token).await
             }
             PowerAction::Kill => unreachable!("handled above"),
         }
+    }
+
+    fn new_start_token(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        *self.start_cancel.lock().expect("start token lock poisoned") = token.clone();
+        token
+    }
+
+    /// Aborts the start in progress, if any.
+    pub(super) fn cancel_start(&self) {
+        self.start_cancel.lock().expect("start token lock poisoned").cancel();
+    }
+
+    /// The daemon may believe the server is offline while its container runs
+    /// (the boot sequence has not re-attached it yet): attach to it instead of
+    /// recreating it, which would kill the process. Returns true if attached.
+    async fn adopt_running_container(self: &Arc<Self>) -> Result<bool, PowerError> {
+        if self.state() != ProcessState::Offline || !self.container_running().await {
+            return Ok(false);
+        }
+        tracing::info!(server = %self.uuid, "server container is already running, re-attaching");
+        self.reattach().await?;
+        Ok(true)
+    }
+
+    /// Prepares an exclusive operation (install, restore, transfer) whose busy
+    /// flag is already set, so no new power action can begin: aborts the start
+    /// in progress, waits for the current power action and stops the process.
+    /// `stopping` is called before a stop is requested.
+    pub(super) async fn stop_for_exclusive(
+        self: &Arc<Self>,
+        timeout: Duration,
+        stopping: impl FnOnce(),
+    ) -> anyhow::Result<()> {
+        self.cancel_start();
+        let _guard = tokio::time::timeout(EXCLUSIVE_LOCK_TIMEOUT, self.power_lock.lock())
+            .await
+            .map_err(|_| anyhow!("timed out waiting for the current power action to finish"))?;
+        self.adopt_running_container().await?;
+        if self.state() != ProcessState::Offline {
+            stopping();
+            self.stop().await?;
+            self.wait_for_stop(timeout, true).await?;
+        }
+        Ok(())
     }
 
     /// Boxed variant of [`Server::handle_power_action`] with an explicit type,
@@ -137,18 +197,29 @@ impl Server {
         Ok(())
     }
 
-    /// (Re)creates the container with the latest configuration and starts it.
-    async fn start_container(self: &Arc<Self>) -> Result<(), PowerError> {
+    /// (Re)creates the container with the latest configuration and starts it,
+    /// unless `token` gets cancelled first.
+    async fn start_container(self: &Arc<Self>, token: &CancellationToken) -> Result<(), PowerError> {
+        if token.is_cancelled() {
+            return Err(PowerError::Aborted);
+        }
         self.stop_requested.store(false, Ordering::Release);
         self.set_state(ProcessState::Starting);
+        let aborted = || anyhow!(PowerError::Aborted);
         let res = async {
             let cfg = self.config();
             self.remove_container().await?;
             self.events.daemon_message("Pulling Docker container image, this could take a few minutes to complete...");
             let image = cfg.container.image.clone();
-            docker::pull_image(&image, |line| tracing::debug!(server = %self.uuid, "{line}")).await?;
+            tokio::select! {
+                r = docker::pull_image(&image, |line| tracing::debug!(server = %self.uuid, "{line}")) => r?,
+                _ = token.cancelled() => return Err(aborted()),
+            }
             self.events.daemon_message("Finished pulling Docker container image");
             let body = container::server_container(&cfg, self.fs.root()).await?;
+            if token.is_cancelled() {
+                return Err(aborted());
+            }
             docker::client()
                 .create_container(
                     Some(CreateContainerOptions { name: Some(self.uuid.clone()), ..Default::default() }),
@@ -157,16 +228,31 @@ impl Server {
                 .await
                 .context("unable to create server container")?;
             self.attach().await?;
+            if token.is_cancelled() {
+                return Err(aborted());
+            }
             docker::client().start_container(&self.uuid, None).await.context("unable to start server container")?;
+            if token.is_cancelled() {
+                // Cancelled while Docker was starting the container.
+                let _ = self.kill_process().await;
+                return Err(aborted());
+            }
             self.on_container_started().await;
             anyhow::Ok(())
         }
         .await;
         if let Err(e) = res {
-            tracing::error!(server = %self.uuid, error = format!("{e:#}"), "failed to start server");
-            self.events.daemon_message(format!("Failed to start the server: {e:#}"));
             self.stop_requested.store(true, Ordering::Release);
             self.set_state(ProcessState::Offline);
+            if token.is_cancelled() {
+                tracing::info!(server = %self.uuid, "server start aborted");
+                self.events.daemon_message("Server start aborted.");
+                // Ends the attach stream of a created but never started container.
+                let _ = self.remove_container().await;
+                return Err(PowerError::Aborted);
+            }
+            tracing::error!(server = %self.uuid, error = format!("{e:#}"), "failed to start server");
+            self.events.daemon_message(format!("Failed to start the server: {e:#}"));
             return Err(PowerError::Other(e));
         }
         Ok(())
@@ -267,6 +353,9 @@ impl Server {
             // The stream dropped (dockerd restart...) but the process lives on.
             tracing::warn!(server = %self.uuid, "console stream closed while the container is still running, re-attaching");
             tokio::time::sleep(Duration::from_secs(1)).await;
+            // This task is the current attach task: detach its handle so that
+            // attaching again does not abort it midway.
+            drop(self.tasks.lock().expect("tasks lock poisoned").attach.take());
             if self.clone().attach_boxed().await.is_ok() {
                 self.on_container_started().await;
                 return;
@@ -388,14 +477,20 @@ impl Server {
             anyhow::bail!("server did not stop within {} seconds", timeout.as_secs());
         }
         self.events.daemon_message("Server did not stop in time, terminating the process...");
-        self.kill().await?;
+        self.kill_process().await?;
         let mut rx = self.state.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(30), rx.wait_for(|s| *s == ProcessState::Offline)).await;
         Ok(())
     }
 
-    /// Kills the process immediately.
+    /// Kills the process immediately and aborts a start in progress.
     pub async fn kill(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.cancel_start();
+        self.kill_process().await
+    }
+
+    /// Kills the process (SIGKILL).
+    async fn kill_process(self: &Arc<Self>) -> anyhow::Result<()> {
         self.stop_requested.store(true, Ordering::Release);
         match docker::client().kill_container(&self.uuid, Some(KillContainerOptions { signal: "SIGKILL".into() })).await
         {

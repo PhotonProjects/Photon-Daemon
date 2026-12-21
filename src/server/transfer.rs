@@ -16,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::Server;
 use crate::config;
-use crate::environment::ProcessState;
 use crate::events::Event;
 use crate::filesystem::archive::{self, CreateOptions};
 use crate::streams::{ChannelWriter, HashingWriter};
@@ -77,11 +76,9 @@ pub fn log(s: &Server, msg: &str) {
 pub async fn push(server: Arc<Server>, transfer: Arc<Transfer>, url: String, token: String) -> Result<()> {
     status(&server, "processing");
     log(&server, "Preparing to stream server data to the destination node...");
-    if server.state() != ProcessState::Offline {
-        log(&server, "Stopping the server before transferring it...");
-        server.stop().await?;
-        server.wait_for_stop(Duration::from_secs(900), true).await?;
-    }
+    server
+        .stop_for_exclusive(Duration::from_secs(900), || log(&server, "Stopping the server before transferring it..."))
+        .await?;
 
     let boundary = format!("photon-transfer-{}", uuid::Uuid::new_v4().simple());
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);

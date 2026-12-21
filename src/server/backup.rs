@@ -14,7 +14,6 @@ use tokio::io::AsyncReadExt;
 
 use super::Server;
 use crate::config;
-use crate::environment::ProcessState;
 use crate::events::Event;
 use crate::filesystem::archive::{self, CreateOptions};
 use crate::remote::{BackupPart, BackupRequest};
@@ -279,10 +278,9 @@ impl Server {
 
     /// Restores a backup, replacing (or merging with) the current files.
     pub async fn restore_backup(self: &Arc<Self>, uuid: String, truncate: bool, source: RestoreSource) -> Result<()> {
-        if self.is_restoring() {
+        if !self.begin_restoring() {
             bail!("a backup is already being restored");
         }
-        self.set_restoring(true);
         let me = self.clone();
         let _reset = Defer::new(move || me.set_restoring(false));
 
@@ -309,11 +307,10 @@ impl Server {
         if !valid_uuid(uuid) {
             bail!("invalid backup identifier");
         }
-        if self.state() != ProcessState::Offline {
-            self.events.daemon_message("Stopping the server before restoring the backup...");
-            self.stop().await?;
-            self.wait_for_stop(Duration::from_secs(300), true).await?;
-        }
+        self.stop_for_exclusive(Duration::from_secs(300), || {
+            self.events.daemon_message("Stopping the server before restoring the backup...")
+        })
+        .await?;
         self.events.daemon_message("Starting restoration of the backup, this may take a while...");
         if truncate {
             self.fs.truncate_root().await.context("unable to clear the server files")?;

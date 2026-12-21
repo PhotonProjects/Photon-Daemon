@@ -69,7 +69,7 @@ impl From<FsError> for ApiError {
 impl From<PowerError> for ApiError {
     fn from(e: PowerError) -> Self {
         match e {
-            PowerError::Locked | PowerError::Busy(_) => ApiError::conflict(e.to_string()),
+            PowerError::Locked | PowerError::Busy(_) | PowerError::Aborted => ApiError::conflict(e.to_string()),
             PowerError::Suspended | PowerError::DiskSpace => ApiError::bad_request(e.to_string()),
             PowerError::Other(e) => ApiError::internal(format!("{e:#}")),
         }
