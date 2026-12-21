@@ -22,10 +22,15 @@ pub(crate) fn apply(body: &str, newline: &'static str, replacements: &[Replaceme
                 i += 1;
                 continue;
             };
+            // Every occurrence of the key is processed (duplicates included).
+            // `found` is set even when the condition does not apply, so an
+            // existing key is never appended a second time.
             if entry.key == key {
                 found = true;
                 if let Some(value) = rep.text_for(Some(&entry.value)) {
                     let content = entry.rewrite(&value);
+                    // The rewritten entry is a single physical line ending
+                    // like the last line of the original entry.
                     let ending = lines.lines[entry.end - 1].ending;
                     lines.lines.splice(entry.start..entry.end, [Line { content, ending }]);
                     i = entry.start + 1;
@@ -57,12 +62,17 @@ struct Entry {
     prefix: String,
     /// Raw separator (`=`, ` = `, `:`, ` `...).
     separator: String,
+    /// Value as written (escapes kept), continuation lines joined.
     raw_value: String,
+    /// Unescaped key, compared with `match`.
     key: String,
+    /// Unescaped value, compared with `if_value`.
     value: String,
 }
 
 impl Entry {
+    /// Parses the entry starting at physical line `start`. `None` for blank
+    /// and comment lines (`#` or `!` after optional whitespace).
     fn parse(lines: &[Line], start: usize) -> Option<Self> {
         let first = lines.get(start)?.content.as_str();
         let trimmed = first.trim_start_matches(is_ws);
@@ -70,7 +80,9 @@ impl Entry {
             return None;
         }
 
-        // Join the logical line.
+        // Join the logical line. As in Java, leading whitespace of
+        // continuation lines is dropped, and a continuation on the last line
+        // of the file simply ends the entry.
         let mut logical = String::new();
         let mut end = start;
         loop {
@@ -91,6 +103,9 @@ impl Entry {
             }
         }
 
+        // The key ends at the first unescaped `=`, `:` or whitespace. The
+        // separator is the whitespace that follows, at most one `=` or `:`,
+        // and the whitespace after it.
         let key_start = logical.len() - logical.trim_start_matches(is_ws).len();
         let mut key_end = logical.len();
         let mut escaped = false;
@@ -143,6 +158,9 @@ fn continued(line: &str) -> Option<&str> {
     (backslashes % 2 == 1).then(|| &line[..line.len() - 1])
 }
 
+/// Resolves Java escapes: `\t`, `\n`, `\r`, `\f`, `\uXXXX`; any other escaped
+/// character stands for itself. An invalid `\u` sequence yields a literal `u`
+/// instead of failing like Java does.
 fn unescape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
@@ -173,6 +191,9 @@ fn unescape(raw: &str) -> String {
     out
 }
 
+/// Escapes a key appended to the file. `#` and `!` only need escaping at the
+/// start, where they would begin a comment. Non ASCII characters are written
+/// as is.
 fn escape_key(key: &str) -> String {
     let mut out = String::with_capacity(key.len());
     for (i, c) in key.chars().enumerate() {
@@ -195,6 +216,9 @@ fn escape_key(key: &str) -> String {
     out
 }
 
+/// Escapes line breaks so a value cannot start a new entry. Everything else
+/// is written as is: a value ending with an odd number of backslashes would
+/// turn the next line into a continuation.
 fn sanitize_value(value: &str) -> String {
     value.replace('\r', "\\r").replace('\n', "\\n")
 }

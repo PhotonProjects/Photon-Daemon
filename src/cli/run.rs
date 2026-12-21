@@ -1,4 +1,10 @@
 //! Daemon boot sequence.
+//!
+//! Order matters: configuration and runtime first, then logging, system
+//! setup (user, directories, passwd files), Docker, the server list from the
+//! Panel, and only then the listeners (SFTP, API). `READY=1` is sent to
+//! systemd once everything is spawned. Shutdown stops the daemon only: game
+//! containers keep running and are re-attached at the next start.
 
 use std::path::Path;
 use std::time::Duration;
@@ -14,6 +20,8 @@ use crate::server::Manager;
 use crate::{activity, banner, logging, remote, sftp, system, utils};
 
 pub fn run(cli: &Cli) -> Result<()> {
+    // Pins the boot time as early as possible: tokens issued before it are
+    // refused, since revocations are kept in memory only.
     crate::events::mark_boot();
     if !cli.config.exists() {
         bail!(
@@ -25,6 +33,8 @@ pub fn run(cli: &Cli) -> Result<()> {
     if cli.debug {
         cfg.debug = true;
     }
+    // Few async workers by default: CPU is left to the game servers, and
+    // heavy work (files, archives) runs on the blocking pool instead.
     let workers = if cfg.api.worker_threads > 0 { cfg.api.worker_threads } else { system::cpu_count().clamp(2, 4) };
     config::set(cfg);
 
@@ -43,10 +53,13 @@ pub fn run(cli: &Cli) -> Result<()> {
     res
 }
 
+/// Boots the daemon and blocks until a stop signal or an API server failure.
 async fn boot(cli: &Cli) -> Result<()> {
     banner::print(crate::VERSION);
     let cfg = config::get();
     let log_dir = Path::new(&cfg.system.log_directory);
+    // A log directory that cannot be written is not fatal: the daemon falls
+    // back to console logging (journald under systemd).
     let _log_guard = match logging::init(cfg.debug, Some(log_dir)) {
         Ok(g) => g,
         Err(e) => {
@@ -63,6 +76,8 @@ async fn boot(cli: &Cli) -> Result<()> {
         tracing::warn!("the daemon is not running as root, file ownership and some docker features may not work");
     }
 
+    // `ensure_user` and `configure_timezone` may fill in configuration values
+    // (uid/gid, timezone); the file is only rewritten when something changed.
     let before = serde_json::to_string(&*config::get()).unwrap_or_default();
     let (uid, gid) = system::ensure_user().context("unable to configure the system user")?;
     system::configure_timezone();
@@ -87,6 +102,9 @@ async fn boot(cli: &Cli) -> Result<()> {
 
     let client = remote::Client::new()?;
     let manager = Manager::new(client.clone());
+    // The server list is required to boot. Up to 6 attempts with a linear
+    // backoff (5 s, 10 s ... 25 s, about 75 s in total) cover a Panel that is
+    // restarting at the same time as the node.
     let mut attempt = 0u32;
     loop {
         attempt += 1;
@@ -105,6 +123,8 @@ async fn boot(cli: &Cli) -> Result<()> {
             Err(e) => return Err(e),
         }
     }
+    // Servers left "installing" or "restoring" by a previous run will never
+    // finish: ask the Panel to reset them.
     if let Err(e) = client.reset_servers_state().await {
         tracing::warn!(error = %e, "unable to reset stale server states on the panel");
     }
@@ -118,6 +138,7 @@ async fn boot(cli: &Cli) -> Result<()> {
         let s = shutdown.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(120));
+            // The first tick completes immediately; skip it.
             tick.tick().await;
             loop {
                 tokio::select! {
@@ -128,6 +149,8 @@ async fn boot(cli: &Cli) -> Result<()> {
         });
     }
     {
+        // Re-attaching and restarting servers runs in the background so the
+        // listeners come up without waiting for every container.
         let m = manager.clone();
         tokio::spawn(async move { m.boot().await });
     }
@@ -143,6 +166,9 @@ async fn boot(cli: &Cli) -> Result<()> {
             }
         });
     }
+    // The certificate must exist before the API server starts, since it reads
+    // the TLS settings when binding. `config::update` below changes them in
+    // memory only.
     if cli.auto_tls {
         let Some(hostname) = cli.tls_hostname.clone() else {
             bail!("--auto-tls requires --tls-hostname");
@@ -177,6 +203,8 @@ async fn boot(cli: &Cli) -> Result<()> {
     shutdown.cancel();
     manager.persist_states();
     activity::persist_now();
+    // Short pause so tasks reacting to the cancellation (connection close
+    // frames, SFTP disconnect requests...) can flush before returning.
     tokio::time::sleep(Duration::from_millis(300)).await;
     if reason.starts_with("api server") {
         bail!("the api server stopped unexpectedly ({reason})");
@@ -185,9 +213,14 @@ async fn boot(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-/// Waits for SIGINT/SIGTERM or for the API server to stop.
+/// Waits for SIGINT/SIGTERM or for the API server to stop, and returns the
+/// reason. A reason starting with `api server` makes the boot fail: the non
+/// zero exit lets the provided systemd unit (`Restart=on-failure`) restart
+/// the daemon.
 async fn wait_for_signal(api: tokio::task::JoinHandle<Result<()>>) -> &'static str {
     use tokio::signal::unix::{SignalKind, signal};
+    // A handler that cannot be installed leaves its branch pending forever
+    // instead of aborting the boot.
     let mut term = signal(SignalKind::terminate()).ok();
     let mut hup = signal(SignalKind::hangup()).ok();
     tokio::pin!(api);

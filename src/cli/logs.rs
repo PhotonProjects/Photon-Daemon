@@ -9,21 +9,26 @@ use anyhow::{Context, Result, bail};
 use super::{Cli, LogsArgs};
 use crate::config::Config;
 
+/// Log levels by increasing severity; the index is the rank.
 const LEVELS: [&str; 5] = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"];
 
+/// Rank of a level name, case insensitive (`warning` is accepted for `warn`).
 fn level_rank(l: &str) -> Option<usize> {
     let l = l.to_uppercase();
     let l = if l == "WARNING" { "WARN".to_string() } else { l };
     LEVELS.iter().position(|x| *x == l)
 }
 
-/// Reads the last `n` lines of a file without loading it entirely.
+/// Reads the last `n` lines of a file without loading it entirely. Also
+/// returns the file length, from which `--follow` continues.
 pub(crate) fn tail(path: &Path, n: usize) -> Result<(Vec<String>, u64)> {
     let mut f = std::fs::File::open(path).with_context(|| format!("unable to open {}", path.display()))?;
     let len = f.metadata()?.len();
     let mut pos = len;
     let mut buf: Vec<u8> = Vec::new();
     let chunk = 64 * 1024u64;
+    // Read 64 KiB chunks backwards until more than `n` newlines are buffered:
+    // the extra one guarantees the first kept line is complete.
     while pos > 0 && buf.iter().filter(|b| **b == b'\n').count() <= n {
         let start = pos.saturating_sub(chunk);
         let mut part = vec![0u8; (pos - start) as usize];
@@ -40,12 +45,16 @@ pub(crate) fn tail(path: &Path, n: usize) -> Result<(Vec<String>, u64)> {
 }
 
 struct Filter {
+    /// Minimum rank in [`LEVELS`].
     min_level: Option<usize>,
+    /// Case insensitive substring.
     grep: Option<String>,
     color: bool,
 }
 
 impl Filter {
+    /// The level is the first word of a daemon log line. Lines without one
+    /// (continuations, installation logs) always pass the level filter.
     fn accept(&self, line: &str) -> bool {
         if let Some(min) = self.min_level {
             let lvl = line.split_whitespace().next().and_then(level_rank);
@@ -63,6 +72,7 @@ impl Filter {
         true
     }
 
+    /// Colours the level word only.
     fn render(&self, line: &str) -> String {
         if !self.color {
             return line.to_string();
@@ -86,6 +96,8 @@ pub fn run(cli: &Cli, a: &LogsArgs) -> Result<()> {
     let cfg = Config::load(&cli.config).unwrap_or_default();
     let path: PathBuf = match &a.install {
         Some(uuid) => {
+            // Validated before being used in a path, so it cannot point
+            // outside the installation log directory.
             if uuid::Uuid::parse_str(uuid).is_err() {
                 bail!("{uuid:?} is not a valid server uuid");
             }
@@ -118,6 +130,9 @@ pub fn run(cli: &Cli, a: &LogsArgs) -> Result<()> {
         return Ok(());
     }
 
+    // Follow by polling. The file is reopened at every poll so a file
+    // replaced by rotation is picked up. `partial` holds an incomplete last
+    // line until its newline arrives. Runs until interrupted.
     let mut partial = String::new();
     loop {
         std::thread::sleep(Duration::from_millis(400));
@@ -127,7 +142,8 @@ pub fn run(cli: &Cli, a: &LogsArgs) -> Result<()> {
         };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
         if len < pos {
-            // Truncated (log rotation with copytruncate).
+            // Truncated (log rotation with copytruncate). A file truncated and
+            // grown past `pos` again between two polls is not detected.
             pos = 0;
             partial.clear();
         }
@@ -138,6 +154,8 @@ pub fn run(cli: &Cli, a: &LogsArgs) -> Result<()> {
         let mut buf = Vec::with_capacity((len - pos) as usize);
         f.take(len - pos).read_to_end(&mut buf)?;
         pos = len;
+        // Decoded per chunk: a multi-byte character split across two polls
+        // shows up as replacement characters.
         partial.push_str(&String::from_utf8_lossy(&buf));
         let mut out = std::io::stdout().lock();
         while let Some(i) = partial.find('\n') {

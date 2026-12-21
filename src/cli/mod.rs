@@ -1,4 +1,8 @@
 //! Command line interface.
+//!
+//! `///` comments on the clap types below are the `--help` text shown to
+//! users; maintainer notes use `//`. Every subcommand except `run` is a short
+//! lived helper that does not start the daemon.
 
 mod config_cmd;
 mod configure;
@@ -35,6 +39,9 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub ignore_certificate_errors: bool,
 
+    // The TLS options below are not `global`: clap only accepts them before
+    // the subcommand (`photon-daemon --auto-tls run`, not `run --auto-tls`)
+    // or through their environment variables.
     /// Obtains and renews a TLS certificate for the API automatically (ACME
     /// HTTP-01 challenge, port 80 must be reachable). Requires --tls-hostname.
     #[arg(long, env = "PHOTON_AUTO_TLS")]
@@ -52,6 +59,7 @@ pub struct Cli {
     #[arg(long, env = "PHOTON_ACME_DIRECTORY", default_value = crate::acme::LETS_ENCRYPT, hide_default_value = true)]
     pub acme_directory: String,
 
+    // Hidden options used by the end-to-end tests (ACME against Pebble).
     /// Additional root certificate trusted for the ACME server (testing).
     #[arg(long, hide = true)]
     pub acme_ca_root: Option<PathBuf>,
@@ -177,8 +185,12 @@ pub struct StatusArgs {
     pub json: bool,
 }
 
+/// Parses the command line and runs the selected command. Errors are printed
+/// with their whole context chain and turn into a failure exit code.
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Process wide setup shared by every command, done before any of them can
+    // open a TLS connection or read the configuration path.
     crate::utils::init_crypto();
     crate::remote::set_insecure(cli.ignore_certificate_errors);
     crate::config::set_path(cli.config.clone());
@@ -207,7 +219,8 @@ pub fn main() -> ExitCode {
     }
 }
 
-/// Builds a small current thread runtime for helper commands.
+/// Builds a small current thread runtime for helper commands. Only `run`
+/// needs the multi-threaded runtime of the daemon.
 pub(crate) fn block_on<F: std::future::Future>(f: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

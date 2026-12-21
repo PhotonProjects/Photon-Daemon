@@ -13,7 +13,14 @@
 //! - [`handler`]: the SFTP protocol handler, every filesystem access goes
 //!   through the sandboxed [`crate::filesystem::Filesystem`] of the server.
 //! - [`auth`]: permissions and per session context.
+//! - [`limits`]: concurrent connection counters (per IP while authenticating,
+//!   per user once logged in).
 //! - [`hostkey`]: persistent Ed25519 host key.
+//!
+//! Permissions are a snapshot taken at login. Sessions are closed when they
+//! are revoked (user deauthorized through `/api/deauthorize-user`, server
+//! suspended or deleted), when the daemon shuts down, or after the inactivity
+//! timeout of [`server`].
 
 mod auth;
 mod handler;

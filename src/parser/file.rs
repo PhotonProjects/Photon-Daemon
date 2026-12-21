@@ -12,6 +12,7 @@ pub(crate) fn apply(body: &str, newline: &'static str, replacements: &[Replaceme
     let mut lines = Lines::parse(body, newline);
     for rep in replacements {
         let mut matched = false;
+        // Every matching line is rewritten, not only the first one.
         for line in lines.lines.iter_mut().filter(|l| l.content.starts_with(rep.key.as_str())) {
             matched = true;
             if let Some(new) = rep.text_for(Some(&line.content)) {

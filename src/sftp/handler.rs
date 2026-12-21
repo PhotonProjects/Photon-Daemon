@@ -4,6 +4,18 @@
 //! (`..` cannot climb above `/`) then handed to the sandboxed
 //! [`Filesystem`] of the server, which resolves it beneath the server root.
 //! Blocking filesystem calls run on the blocking thread pool.
+//!
+//! russh-sftp runs one handler per channel and awaits each request before
+//! reading the next one, so the requests of a channel are processed in order
+//! and the handler state (open handles) needs no locking. File handles hold
+//! descriptors (directory handles only a path and a listing); everything
+//! still open is closed when the handler is dropped at the end of the
+//! channel.
+//!
+//! Requests are checked against the permissions granted at login (see
+//! [`Permission`]). Every modifying request also honours the global
+//! `system.sftp.read_only` switch and the egg denylist, and writes are
+//! accounted against the disk quota.
 
 use std::collections::HashMap;
 use std::fs::{File as StdFile, FileTimes, Metadata};
@@ -28,9 +40,13 @@ use crate::filesystem::{Filesystem, FsError, OpenOptions};
 
 /// Maximum open file/directory handles per SFTP session.
 pub(crate) const MAX_HANDLES: usize = 256;
-/// Maximum packet accepted from clients.
+/// Maximum packet accepted from clients (also advertised through
+/// `limits@openssh.com`).
 const MAX_PACKET_LEN: u32 = 256 * 1024;
-/// Maximum payload of a single read or write.
+/// Maximum payload of a single read or write. The margin below
+/// `MAX_PACKET_LEN` leaves room for the packet header (type, request id,
+/// handle, offset, length). Larger reads are answered with fewer bytes, which
+/// the protocol allows.
 pub(crate) const MAX_IO_LEN: u32 = MAX_PACKET_LEN - 1024;
 /// Directory entries returned per `SSH_FXP_READDIR`.
 const READDIR_BATCH: usize = 128;
@@ -38,21 +54,30 @@ const READDIR_BATCH: usize = 128;
 const DEFAULT_FILE_MODE: u32 = 0o644;
 /// Block size reported by `statvfs@openssh.com`.
 const STATVFS_BLOCK: u64 = 4096;
+/// `ST_RDONLY` flag of `statvfs`.
 const ST_RDONLY: u64 = 1;
 
+/// Result of a request: the error becomes the `SSH_FXP_STATUS` reply.
 type Reply<T> = Result<T, StatusReply>;
 
 struct FileHandle {
+    /// Shared with the blocking tasks performing reads and writes.
     file: Arc<StdFile>,
+    /// Normalised path the handle was opened with, used for the checks of
+    /// `FSETSTAT`.
     path: String,
+    /// Access granted at open time; `READ` and `WRITE` on the handle are
+    /// checked against these flags.
     read: bool,
     write: bool,
+    /// Writes go to the end of the file whatever their offset (`O_APPEND`).
     append: bool,
 }
 
 struct DirHandle {
     path: String,
-    /// Loaded on the first `READDIR`.
+    /// Loaded on the first `READDIR`, then drained in batches: the listing is
+    /// a snapshot taken at that moment.
     entries: Option<std::vec::IntoIter<(String, Metadata)>>,
 }
 
@@ -63,8 +88,11 @@ enum OpenHandle {
 
 pub(crate) struct SftpHandler {
     ctx: Arc<SessionContext>,
+    /// Open handles by id. Clients see the id as a hexadecimal string.
     handles: HashMap<u32, OpenHandle>,
+    /// Next id to try. It wraps around and skips ids still in use.
     next_handle: u32,
+    /// Set by `SSH_FXP_INIT`; a second `INIT` is rejected.
     initialized: bool,
 }
 
@@ -78,7 +106,10 @@ struct Changes {
 }
 
 impl Changes {
+    /// `None` when nothing applicable was requested (for instance only
+    /// ownership), in which case the request succeeds without effect.
     fn from_attrs(attrs: &FileAttributes) -> Option<Self> {
+        // SFTP v3 carries times as 32-bit seconds since the Unix epoch.
         let mut times = None;
         if attrs.atime.is_some() || attrs.mtime.is_some() {
             let mut t = FileTimes::new();
@@ -97,7 +128,8 @@ impl Changes {
 }
 
 /// Normalises a client supplied path into an absolute server path where `/`
-/// is the server root. Relative paths are relative to `/`.
+/// is the server root. Relative paths are relative to `/`. This is purely
+/// lexical: symlinks are resolved later, beneath the root, by the filesystem.
 pub(crate) fn normalize(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
@@ -120,6 +152,8 @@ pub(crate) fn normalize(path: &str) -> String {
     out
 }
 
+/// Normalises a client path, rejecting NUL bytes (they cannot appear in a
+/// Unix path and would truncate it in system calls).
 fn resolve(path: &str) -> Reply<String> {
     if path.contains('\0') {
         return Err(StatusCode::BadMessage.with_message("invalid path"));
@@ -156,6 +190,8 @@ fn invalid_handle() -> StatusReply {
     StatusCode::Failure.with_message("invalid handle")
 }
 
+/// Maps sandbox errors to SFTP v3 status codes. v3 only defines a handful of
+/// codes, so most errors become `SSH_FX_FAILURE` with a message.
 fn fs_error(e: FsError) -> StatusReply {
     match e {
         FsError::NotFound => StatusCode::NoSuchFile.into(),
@@ -251,7 +287,8 @@ impl SftpHandler {
     }
 
     /// Checks that `path` may be modified: global read only mode and egg
-    /// denylist.
+    /// denylist. The configuration is read on every call, so toggling
+    /// `read_only` also applies to sessions already open.
     fn check_writable(&self, path: &str) -> Reply<()> {
         if config::get().system.sftp.read_only {
             return Err(StatusCode::PermissionDenied.with_message("sftp access is read only"));
@@ -267,6 +304,9 @@ impl SftpHandler {
         self.require(p)
     }
 
+    /// Refuses when the server is already over its quota (possibly stale
+    /// usage). Failing to compute the usage does not block writes; it is
+    /// only logged.
     async fn check_disk_space(&self) -> Reply<()> {
         match self.fs().has_space_available(true).await {
             Ok(()) => Ok(()),
@@ -278,6 +318,8 @@ impl SftpHandler {
         }
     }
 
+    /// Records an activity event for this session (SFTP events are aggregated
+    /// by the activity module before being sent to the Panel).
     fn record(&self, event: &str, metadata: serde_json::Value) {
         activity::record(
             Activity::new(self.ctx.server_uuid(), event)
@@ -287,10 +329,12 @@ impl SftpHandler {
         );
     }
 
+    /// Stores an open handle and returns its id, hex encoded.
     fn insert_handle(&mut self, h: OpenHandle) -> Reply<SftpHandle> {
         if self.handles.len() >= MAX_HANDLES {
             return Err(StatusCode::Failure.with_message("too many open handles"));
         }
+        // Terminates quickly: at most `MAX_HANDLES` ids are in use.
         loop {
             let id = self.next_handle;
             self.next_handle = self.next_handle.wrapping_add(1);
@@ -322,6 +366,8 @@ impl SftpHandler {
         Ok(Attrs { id, attrs: FileAttributes::from(&meta) })
     }
 
+    /// Path based attribute change, shared by `SETSTAT` and by `FSETSTAT` on
+    /// directory handles. Requires `file.update`.
     async fn setstat_path(&self, id: u32, path: String, changes: Changes) -> Reply<Status> {
         self.require_write(Permission::Update, &path)?;
         let p = path.clone();
@@ -341,7 +387,9 @@ impl SftpHandler {
             self.fs().chmod(&path, mode).await.map_err(fs_error)?;
         }
         if let Some(times) = changes.times {
-            // Best effort, applied through a file descriptor.
+            // Best effort, applied through a file descriptor. `open` refuses
+            // directories and other non regular files, whose times are then
+            // left unchanged without reporting an error.
             let p = path.clone();
             let res = self
                 .blocking(move |fs| {
@@ -357,6 +405,9 @@ impl SftpHandler {
         Ok(ok(id))
     }
 
+    /// `statvfs@openssh.com` (used by `df` in the OpenSSH client). The path
+    /// only has to exist in the sandbox: the figures are the same for every
+    /// path of the server.
     async fn ext_statvfs(&self, id: u32, data: Vec<u8>) -> Reply<Packet> {
         self.require(Permission::Read)?;
         let req: StatvfsExtension =
@@ -371,6 +422,10 @@ impl SftpHandler {
         let fs = self.fs();
         let frsize = host.f_frsize.max(1);
         let limit = u64::try_from(fs.disk_limit()).unwrap_or(0);
+        // With a disk limit, sizes describe the quota (total = limit,
+        // free = limit - usage) so clients see the space they may actually
+        // use. Inode counts always come from the host filesystem. Sizes are in
+        // bytes here and reported in `STATVFS_BLOCK` units below.
         let (total, free, avail) = if limit > 0 {
             let used = fs.disk_usage(true).await.unwrap_or_else(|_| fs.cached_usage());
             let free = limit.saturating_sub(u64::try_from(used).unwrap_or(0));
@@ -382,6 +437,7 @@ impl SftpHandler {
                 host.f_bavail.saturating_mul(frsize),
             )
         };
+        // Read only when this session cannot write at all.
         let read_only = config::get().system.sftp.read_only
             || !(self.ctx.permissions.has(Permission::Create) || self.ctx.permissions.has(Permission::Update));
         let st = Statvfs {
@@ -401,6 +457,8 @@ impl SftpHandler {
         Ok(Packet::ExtendedReply(ExtendedReply { id, data }))
     }
 
+    /// `fsync@openssh.com`. No permission check: it only flushes a handle the
+    /// session already opened.
     async fn ext_fsync(&self, id: u32, data: Vec<u8>) -> Reply<Packet> {
         let req: FsyncExtension =
             russh_sftp::de::from_bytes(&mut Bytes::from(data)).map_err(|_| StatusReply::new(StatusCode::BadMessage))?;
@@ -409,6 +467,8 @@ impl SftpHandler {
         Ok(Packet::Status(ok(id)))
     }
 
+    /// `limits@openssh.com`: lets clients size their requests to what this
+    /// server accepts.
     fn ext_limits(id: u32) -> Reply<Packet> {
         let limits = LimitsExtension {
             max_packet_len: MAX_PACKET_LEN.into(),
@@ -432,6 +492,8 @@ impl russh_sftp::server::Handler for SftpHandler {
         if std::mem::replace(&mut self.initialized, true) {
             return Err(StatusCode::Failure.with_message("duplicate init"));
         }
+        // Version 3 is answered whatever the client asks, like OpenSSH. The
+        // extensions are advertised with the versions OpenSSH uses.
         let mut v = Version::new();
         v.extensions.insert(extensions::STATVFS.to_string(), "2".to_string());
         v.extensions.insert(extensions::FSYNC.to_string(), "1".to_string());
@@ -444,6 +506,8 @@ impl russh_sftp::server::Handler for SftpHandler {
             return Err(StatusCode::Failure.with_message("too many open handles"));
         }
         let path = resolve(&filename)?;
+        // Any flag implying a modification makes this a write open. A request
+        // with neither read nor write flags is treated as a read.
         let write = pflags.intersects(OpenFlags::WRITE | OpenFlags::APPEND | OpenFlags::CREATE | OpenFlags::TRUNCATE);
         let read = pflags.contains(OpenFlags::READ) || !write;
         let append = pflags.contains(OpenFlags::APPEND);
@@ -453,6 +517,9 @@ impl russh_sftp::server::Handler for SftpHandler {
 
         let file = if write {
             self.check_writable(&path)?;
+            // Early refusal without touching the disk; the exact permission
+            // (`create` for a new file, `update` for an existing one) is
+            // checked below once the file has been looked up.
             if !(self.ctx.permissions.has(Permission::Create) || self.ctx.permissions.has(Permission::Update)) {
                 return Err(denied());
             }
@@ -480,6 +547,8 @@ impl russh_sftp::server::Handler for SftpHandler {
                     OpenOptions { read, write: true, create_new: true, append, mode: Some(mode), ..Default::default() }
                 }
             };
+            // No new write handle once the quota is exceeded; each write is
+            // checked again against the quota.
             self.check_disk_space().await?;
             let p = path.clone();
             let file = self.blocking(move |fs| fs.open(&p, opts)).await?;
@@ -523,6 +592,8 @@ impl russh_sftp::server::Handler for SftpHandler {
     }
 
     async fn close(&mut self, id: u32, handle: SftpHandle) -> Reply<Status> {
+        // Dropping the handle closes the descriptor (once no blocking task
+        // still holds a clone of it).
         match self.handles.remove(&Self::handle_id(&handle)?) {
             Some(_) => Ok(ok(id)),
             None => Err(invalid_handle()),
@@ -536,6 +607,8 @@ impl russh_sftp::server::Handler for SftpHandler {
         }
         let file = h.file.clone();
         let len = len.min(MAX_IO_LEN) as usize;
+        // Positional reads: the handle has no cursor, every request carries
+        // its own offset. The loop only stops early at end of file.
         let data = self
             .blocking(move |_| {
                 let mut buf = vec![0u8; len];
@@ -552,6 +625,7 @@ impl russh_sftp::server::Handler for SftpHandler {
                 Ok(buf)
             })
             .await?;
+        // `SSH_FX_EOF` tells the client nothing is left at this offset.
         if data.is_empty() && len > 0 {
             return Err(StatusCode::Eof.into());
         }
@@ -567,7 +641,10 @@ impl russh_sftp::server::Handler for SftpHandler {
         let end = offset.checked_add(data.len() as u64).ok_or_else(|| StatusReply::new(StatusCode::BadMessage))?;
         self.blocking(move |fs| {
             let before = file.metadata()?.len();
-            // Only bytes extending the file count towards the quota.
+            // Only bytes extending the file count towards the quota (all of
+            // them in append mode, where the offset is ignored). The size is
+            // sampled before writing, so concurrent writers to the same file
+            // can skew the cached usage until the next full disk scan.
             let grow = if append { data.len() as u64 } else { end.saturating_sub(before) };
             if grow > 0 {
                 fs.has_space_for(to_i64(grow))?;
@@ -595,6 +672,8 @@ impl russh_sftp::server::Handler for SftpHandler {
     }
 
     async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Reply<Attrs> {
+        // No permission check: the handle already passed those of
+        // `open`/`opendir`.
         let meta = match self.handles.get(&Self::handle_id(&handle)?) {
             Some(OpenHandle::File(f)) => {
                 let file = f.file.clone();
@@ -635,6 +714,9 @@ impl russh_sftp::server::Handler for SftpHandler {
         } else {
             self.require_write(Permission::Update, &path)?;
         }
+        // Mode and times go through the handle's descriptor, which works
+        // whatever its access mode. A size change needs a writable descriptor:
+        // a read only handle reopens the file by path for writing.
         self.blocking(move |fs| {
             if let Some(size) = changes.size {
                 if writable {
@@ -686,6 +768,7 @@ impl russh_sftp::server::Handler for SftpHandler {
             }
         }
         let Some(OpenHandle::Dir(d)) = self.handles.get_mut(&hid) else { return Err(invalid_handle()) };
+        // Entries carry `lstat` metadata: symlinks are listed as links.
         let files: Vec<File> = d
             .entries
             .as_mut()
@@ -701,6 +784,8 @@ impl russh_sftp::server::Handler for SftpHandler {
         let path = resolve(&filename)?;
         self.require_write(Permission::Delete, &path)?;
         let p = path.clone();
+        // `lstat`: a symlink to a directory is removed as a link. Directories
+        // themselves must go through `RMDIR`.
         let meta = self.blocking(move |fs| fs.metadata(&p, false)).await?;
         if meta.is_dir() {
             return Err(fs_error(FsError::IsDirectory));
@@ -717,6 +802,10 @@ impl russh_sftp::server::Handler for SftpHandler {
         if path == "/" {
             return Err(fs_error(FsError::Exists));
         }
+        // `create_directory` behaves like `mkdir -p` (creates missing parents,
+        // accepts an existing directory); SFTP `MKDIR` must do neither, so both
+        // cases are checked first. Client supplied attributes are ignored: new
+        // directories get the filesystem default mode (`0755`).
         let (p, par) = (path.clone(), parent(&path).to_string());
         self.blocking(move |fs| {
             if lookup(fs, &p, false)?.is_some() {
@@ -742,6 +831,9 @@ impl russh_sftp::server::Handler for SftpHandler {
         }
         self.require_write(Permission::Delete, &path)?;
         let p = path.clone();
+        // `Filesystem::delete` is recursive, so emptiness is checked first to
+        // keep the SFTP `RMDIR` semantics. An entry created between this check
+        // and the delete is removed with the directory.
         self.blocking(move |fs| {
             if !fs.metadata(&p, false)?.is_dir() {
                 return Err(FsError::NotDirectory);
@@ -759,6 +851,9 @@ impl russh_sftp::server::Handler for SftpHandler {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Reply<Name> {
+        // Lexical only: symlinks are not resolved and the path does not have
+        // to exist. Clients call `realpath(".")` to find their start
+        // directory, which is `/`.
         self.require(Permission::Read)?;
         Ok(Name { id, files: vec![File::dummy(resolve(&path)?)] })
     }
@@ -768,6 +863,10 @@ impl russh_sftp::server::Handler for SftpHandler {
         if from == "/" || to == "/" {
             return Err(denied());
         }
+        // `Filesystem::rename` refuses to replace an existing target (it fails
+        // with `Exists`, the SFTP v3 semantics), so only `file.update` is
+        // required, not `file.delete`. Missing parent directories of `to` are
+        // created by the filesystem.
         self.require_write(Permission::Update, &from)?;
         self.check_writable(&to)?;
         self.fs().rename(&from, &to).await.map_err(fs_error)?;
@@ -779,6 +878,8 @@ impl russh_sftp::server::Handler for SftpHandler {
     async fn readlink(&mut self, id: u32, path: String) -> Reply<Name> {
         self.require(Permission::Read)?;
         let p = resolve(&path)?;
+        // The target is returned as stored (links created through SFTP are
+        // stored relative to their directory).
         let target = self.blocking(move |fs| fs.read_link(&p)).await?;
         Ok(Name {
             id,
@@ -795,7 +896,9 @@ impl russh_sftp::server::Handler for SftpHandler {
             return Err(StatusCode::BadMessage.with_message("invalid symlink target"));
         }
         self.require_write(Permission::Create, &link)?;
-        // A relative target is relative to the directory of the link.
+        // A relative target is relative to the directory of the link. The
+        // target is turned into a server path so the filesystem can check that
+        // it stays inside the root.
         let target = if target.starts_with('/') {
             normalize(&target)
         } else {

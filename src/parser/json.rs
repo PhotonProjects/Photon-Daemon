@@ -1,5 +1,6 @@
 //! `json` parser: path based replacements, pretty printed output (4 spaces,
-//! original key order).
+//! original key order, which relies on the `preserve_order` feature of
+//! `serde_json`). The original formatting is not kept.
 
 use anyhow::{Context as _, Result};
 use serde::Serialize;
@@ -14,6 +15,7 @@ pub(crate) fn apply(body: &str, replacements: &[Replacement]) -> Result<String> 
     } else {
         serde_json::from_str(body).context("invalid JSON document")?
     };
+    // A `null` document is treated as an empty one.
     if root.is_null() {
         root = Value::Object(serde_json::Map::new());
     }
@@ -32,6 +34,8 @@ pub(crate) fn apply(body: &str, replacements: &[Replacement]) -> Result<String> 
         serde_json::Serializer::with_formatter(&mut out, serde_json::ser::PrettyFormatter::with_indent(b"    "));
     root.serialize(&mut ser).context("cannot serialize JSON document")?;
     let mut out = String::from_utf8(out).context("serialized JSON is not UTF-8")?;
+    // The serializer emits no final newline: add one when the source had one
+    // or the file is new.
     if body.trim().is_empty() || body.ends_with('\n') {
         out.push('\n');
     }

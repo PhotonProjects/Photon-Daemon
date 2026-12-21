@@ -13,8 +13,11 @@ use super::Replacement;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Segment {
+    /// Map key. A numeric key also indexes sequences.
     Key(String),
+    /// `[n]`. Applied to a map, it looks up the key `"n"`.
     Index(usize),
+    /// `*` or `[*]`.
     Wildcard,
 }
 
@@ -52,6 +55,8 @@ pub(crate) fn parse(path: &str) -> Vec<Segment> {
     segments
 }
 
+/// Ends the current key. Empty keys (`a..b`, leading or trailing dots, a dot
+/// after `]`) are dropped.
 fn flush(segments: &mut Vec<Segment>, current: &mut String, literal: &mut bool) {
     if current.is_empty() && !*literal {
         return;
@@ -61,6 +66,8 @@ fn flush(segments: &mut Vec<Segment>, current: &mut String, literal: &mut bool) 
     *literal = false;
 }
 
+/// Segment for the content of `[...]`: wildcard, index, or a key with
+/// optional matching quotes.
 fn bracket(inner: &str) -> Segment {
     if inner == "*" {
         return Segment::Wildcard;
@@ -73,7 +80,8 @@ fn bracket(inner: &str) -> Segment {
     Segment::Key(unquoted.to_owned())
 }
 
-/// A non-negative decimal integer made of ASCII digits only.
+/// A non-negative decimal integer made of ASCII digits only (no sign or
+/// spaces, unlike `str::parse`, which accepts a leading `+`).
 pub(crate) fn parse_index(s: &str) -> Option<usize> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -81,10 +89,12 @@ pub(crate) fn parse_index(s: &str) -> Option<usize> {
     s.parse().ok()
 }
 
+/// Shape of a node, as far as path walking is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Map,
     Seq,
+    /// Null can be turned into a map or a sequence when creating a path.
     Null,
     Scalar,
 }
@@ -105,7 +115,9 @@ pub(crate) trait Tree: Sized {
     fn index_mut(&mut self, index: usize) -> Option<&mut Self>;
     /// Appends to a sequence and returns the new child.
     fn push(&mut self, value: Self) -> Option<&mut Self>;
+    /// Every direct child (map values or sequence items), for wildcards.
     fn children_mut(&mut self) -> Vec<&mut Self>;
+    /// Converts a replacement value into a node of this tree.
     fn from_json(value: serde_json::Value) -> Result<Self>;
 }
 
@@ -117,7 +129,12 @@ pub(crate) fn apply<T: Tree>(root: &mut T, segments: &[Segment], rep: &Replaceme
     walk(root, segments, rep, !rep.is_conditional())
 }
 
+/// `create` tells whether missing keys may be created on the way down; it is
+/// off for conditional replacements and below a wildcard.
 fn walk<T: Tree>(node: &mut T, segments: &[Segment], rep: &Replacement, create: bool) -> Result<usize> {
+    // End of the path: the target is replaced whatever its type. Containers
+    // have no scalar text, so only an unconditional replacement overwrites
+    // them.
     let Some((segment, rest)) = segments.split_first() else {
         let current = node.scalar_text();
         return Ok(match rep.typed_for(current.as_deref()) {
@@ -145,7 +162,8 @@ fn walk<T: Tree>(node: &mut T, segments: &[Segment], rep: &Replacement, create: 
     }
 }
 
-/// Whether the remaining segments can be created from nothing.
+/// Whether the remaining segments can be created from nothing. Index 0 is
+/// the only index that exists once a new sequence gets its first item.
 fn buildable(rest: &[Segment]) -> bool {
     rest.iter().all(|s| match s {
         Segment::Key(_) => true,
@@ -155,6 +173,10 @@ fn buildable(rest: &[Segment]) -> bool {
 }
 
 fn descend_key<T: Tree>(node: &mut T, key: &str, rest: &[Segment], rep: &Replacement, create: bool) -> Result<usize> {
+    // Only null becomes a map: an existing scalar or sequence is never
+    // clobbered to go deeper. The whole remaining path is checked before
+    // creating anything, so a path that cannot be completed leaves no
+    // partial structure behind.
     if node.kind() == Kind::Null && create && buildable(rest) {
         *node = T::new_map();
     }
@@ -194,6 +216,8 @@ fn descend_index<T: Tree>(
         }
         Kind::Seq => {
             let len = node.seq_len();
+            // A missing item can only be appended right at the end (`index ==
+            // len`): holes are never filled with nulls.
             if index < len {
                 match node.index_mut(index) {
                     Some(child) => walk(child, rest, rep, create),

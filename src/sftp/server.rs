@@ -1,4 +1,10 @@
 //! TCP listener and per connection lifecycle.
+//!
+//! Each accepted connection runs in its own task ([`run_connection`]), which
+//! drives the russh session future and watches, next to it, the login
+//! deadline, the daemon shutdown and the revocation bus. Closing is always
+//! requested gracefully first (SSH disconnect message), then forced by
+//! dropping the session after [`CLOSE_GRACE`].
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -28,10 +34,15 @@ use crate::server::Manager;
 
 /// Time allowed to complete the SSH handshake and authenticate.
 const LOGIN_GRACE: Duration = Duration::from_secs(120);
-/// Idle sessions are closed after this delay.
+/// Idle sessions are closed after this delay (nothing received from the
+/// client).
 const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(600);
-/// Constant time of a rejected authentication attempt.
+/// Constant time of a rejected authentication attempt. It slows down password
+/// guessing and keeps the response time from revealing how the Panel answered
+/// (as long as the Panel answers within this delay).
 const AUTH_REJECTION_TIME: Duration = Duration::from_secs(2);
+/// Failed authentication attempts allowed on one connection before russh
+/// disconnects it.
 const MAX_AUTH_ATTEMPTS: usize = 6;
 /// Delay given to a session to close after a disconnect was requested
 /// before the connection is dropped.
@@ -92,6 +103,9 @@ impl SftpServer {
         tracing::info!(address = %address, fingerprint = %self.fingerprint(), "sftp server listening");
         let mut tasks = JoinSet::new();
         loop {
+            // `biased`: shutdown wins over new connections, and finished tasks
+            // are reaped before accepting so the set does not keep their
+            // results around.
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
@@ -114,7 +128,9 @@ impl SftpServer {
         if !tasks.is_empty() {
             tracing::info!(connections = tasks.len(), "closing sftp sessions");
         }
-        // Every connection task observes the cancellation and disconnects.
+        // Every connection task observes the cancellation and disconnects. Each
+        // one drops its connection at most `CLOSE_GRACE` after the request, so
+        // waiting a little longer than that only aborts tasks that are stuck.
         let drained = tokio::time::timeout(CLOSE_GRACE + Duration::from_secs(1), async {
             while tasks.join_next().await.is_some() {}
         })
@@ -126,13 +142,23 @@ impl SftpServer {
         Ok(())
     }
 
+    /// Prepares the task of an accepted connection. Returns `None` when the
+    /// address already has too many unauthenticated connections: the stream
+    /// is then dropped before the SSH banner is sent.
+    ///
+    /// The per IP slot taken here is held by the [`SshHandler`] until
+    /// authentication succeeds or the connection ends.
     fn connection(
         &self,
         stream: TcpStream,
         peer: SocketAddr,
         shutdown: CancellationToken,
     ) -> Option<impl Future<Output = ()> + Send + 'static> {
+        // On a dual stack listener IPv4 clients appear as IPv4-mapped IPv6
+        // addresses; canonicalising makes limits and logs use the IPv4 form.
         let ip = peer.ip().to_canonical();
+        // Read at every connection, so a configuration change applies to new
+        // connections without a restart.
         let max = config::get().system.sftp.max_authenticating_connections_per_ip;
         let Some(slot) = self.shared.authenticating.acquire(ip, max) else {
             tracing::debug!(%ip, max, "too many unauthenticated sftp connections from this address");
@@ -157,12 +183,16 @@ fn ssh_config(key: PrivateKey) -> russh::server::Config {
         keys: vec![key],
         max_auth_attempts: MAX_AUTH_ATTEMPTS,
         inactivity_timeout: Some(INACTIVITY_TIMEOUT),
+        // The server sends no keepalives: idle connections, dead peers
+        // included, are closed by `inactivity_timeout`.
         keepalive_interval: None,
         nodelay: true,
         ..Default::default()
     }
 }
 
+/// Next revocation event, or a future that never completes when there is no
+/// subscription (which disables the matching `select!` branch).
 async fn next_revocation(
     rx: &mut Option<broadcast::Receiver<Revocation>>,
 ) -> Result<Revocation, broadcast::error::RecvError> {
@@ -172,6 +202,9 @@ async fn next_revocation(
     }
 }
 
+/// Identity sent by the handler after authentication (`None` if the handler
+/// was dropped without authenticating), or a future that never completes once
+/// the receiver has been consumed.
 async fn next_identity(rx: &mut Option<oneshot::Receiver<Identity>>) -> Option<Identity> {
     match rx {
         Some(rx) => rx.await.ok(),
@@ -181,6 +214,7 @@ async fn next_identity(rx: &mut Option<oneshot::Receiver<Identity>>) -> Option<I
 
 /// Asks the session to disconnect without blocking the connection task (the
 /// request goes through a bounded queue drained by the session itself).
+/// Returns the deadline after which the connection is dropped regardless.
 fn request_disconnect(handle: &russh::server::Handle, reason: &'static str) -> Instant {
     let handle = handle.clone();
     tokio::spawn(async move {
@@ -189,6 +223,18 @@ fn request_disconnect(handle: &russh::server::Handle, reason: &'static str) -> I
     Instant::now() + CLOSE_GRACE
 }
 
+/// Drives one connection from the identification exchange to its end.
+///
+/// The session future is polled here (not spawned) so that dropping it closes
+/// the connection. Next to it the loop waits for:
+/// - the identity of the user, sent once by the handler after a successful
+///   authentication, which starts the revocation subscription;
+/// - revocations matching that identity;
+/// - the daemon shutdown;
+/// - the login deadline, while the connection is not authenticated.
+///
+/// Each of the last three requests a graceful disconnect once, and the
+/// connection is dropped if the session has not ended `CLOSE_GRACE` later.
 async fn run_connection(
     config: Arc<russh::server::Config>,
     stream: SshIdSniffer<TcpStream>,
@@ -198,6 +244,9 @@ async fn run_connection(
     ip: IpAddr,
 ) {
     let login_deadline = Instant::now() + LOGIN_GRACE;
+    // `start_stream` only covers the exchange of identification strings; the
+    // rest of the login is bounded by the `sleep_until(login_deadline)` branch
+    // below.
     let started = tokio::time::timeout_at(login_deadline, russh::server::start_stream(config, stream, handler));
     let (handle, session) = match started.await {
         Ok(Ok(s)) => s,
@@ -227,14 +276,20 @@ async fn run_connection(
                 break;
             }
             id = next_identity(&mut identity_rx) => {
+                // The oneshot yields at most once, whatever the outcome.
                 identity_rx = None;
                 if let Some(id) = id {
+                    // Subscribing only now means revocations published earlier
+                    // (for instance while the Panel was validating the
+                    // credentials) are not seen.
                     revocations = Some(events::subscribe_revocations());
                     identity = Some(id);
                 }
             }
             rev = next_revocation(&mut revocations) => match rev {
                 Ok(r) => {
+                    // SFTP sessions have no token id: revocations limited to
+                    // specific `jti`s never match them.
                     if let Some(id) = &identity
                         && r.matches(&id.user, &id.server, None)
                         && force_close_at.is_none()
@@ -243,6 +298,8 @@ async fn run_connection(
                         force_close_at = Some(request_disconnect(&handle, "session revoked"));
                     }
                 }
+                // Skipped events are not replayed: if one of them targeted this
+                // session, the session stays open.
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(%ip, skipped = n, "sftp session missed revocation events");
                 }
@@ -255,6 +312,8 @@ async fn run_connection(
                 tracing::debug!(%ip, "sftp authentication timed out");
                 force_close_at = Some(request_disconnect(&handle, "authentication timeout"));
             }
+            // The `login_deadline` fallback is never awaited: the branch is
+            // disabled until a close has been requested.
             _ = tokio::time::sleep_until(force_close_at.unwrap_or(login_deadline)), if force_close_at.is_some() => {
                 tracing::debug!(%ip, "sftp session did not close in time, dropping the connection");
                 break;
@@ -265,23 +324,36 @@ async fn run_connection(
 
 /// Transparent stream wrapper capturing the SSH identification string sent
 /// by the client (`SSH-2.0-OpenSSH_9.6`), which russh does not expose before
-/// authentication.
+/// authentication. The string is forwarded to the Panel with each
+/// authentication request.
+///
+/// Only the first bytes of the connection are inspected: once the line is
+/// captured, or sniffing is given up, reads pass through untouched.
 struct SshIdSniffer<S> {
     inner: S,
+    /// Where the identification string goes. `None` once captured or given up.
     sink: Option<Arc<OnceLock<String>>>,
+    /// Bytes of the current, incomplete line.
     line: Vec<u8>,
+    /// Lines seen before the identification string.
     lines: u8,
 }
 
 impl<S> SshIdSniffer<S> {
+    /// RFC 4253 limits the identification string to 255 characters.
     const MAX_LINE: usize = 255;
+    /// Lines tolerated before the identification string. RFC 4253 only allows
+    /// them from servers, but a few are accepted from clients as well.
     const MAX_LINES: u8 = 8;
 
     fn new(inner: S, sink: Arc<OnceLock<String>>) -> Self {
         Self { inner, sink: Some(sink), line: Vec::new(), lines: 0 }
     }
 
+    /// Feeds freshly read bytes. Gives up (clears `sink`) at end of stream,
+    /// on an over long line or after too many lines.
     fn inspect(&mut self, data: &[u8]) {
+        // An empty read is the end of the stream.
         if data.is_empty() {
             self.sink = None;
             return;
@@ -298,6 +370,8 @@ impl<S> SshIdSniffer<S> {
             let line = String::from_utf8_lossy(&self.line);
             let line = line.trim_end_matches('\r');
             if line.starts_with("SSH-") {
+                // Control characters are stripped: the value ends up in Panel
+                // requests and logs.
                 if let Some(sink) = self.sink.take() {
                     let _ = sink.set(line.chars().filter(|c| !c.is_control()).collect());
                 }
@@ -321,6 +395,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for SshIdSniffer<S> {
         ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
         if this.sink.is_some() {
             this.inspect(&buf.filled()[before..]);
+            // Done sniffing: release the line buffer for the rest of the
+            // connection.
             if this.sink.is_none() {
                 this.line = Vec::new();
             }

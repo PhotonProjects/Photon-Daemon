@@ -26,9 +26,12 @@ pub(crate) fn apply(body: &str, newline: &'static str, replacements: &[Replaceme
     lines.render()
 }
 
+/// Classification of one physical line.
 #[derive(Debug)]
 enum Kind {
+    /// Blank, comment or unparsable line.
     Other,
+    /// `[name]` header, name trimmed.
     Section(String),
     Pair {
         key: String,
@@ -45,11 +48,15 @@ fn classify(line: &str) -> Kind {
     if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
         return Kind::Other;
     }
+    // Anything after the closing `]` is ignored.
     if let Some(rest) = trimmed.strip_prefix('[')
         && let Some(end) = rest.find(']')
     {
         return Kind::Section(rest[..end].trim().to_owned());
     }
+    // `=` takes precedence over `:` wherever it appears: `a:b=c` is the key
+    // `a:b`, and a `key: value` line whose value contains `=` is split at that
+    // `=`. `:` is only used on lines without any `=`.
     let Some(sep) = line.find('=').or_else(|| line.find(':')) else {
         return Kind::Other;
     };
@@ -78,6 +85,8 @@ struct Region {
     end: usize,
 }
 
+/// Splits the file into regions. The first one is always the top-level
+/// region (possibly empty); a section name appearing twice yields two regions.
 fn regions(kinds: &[Kind]) -> Vec<Region> {
     let mut out = vec![Region { header: None, name: None, start: 0, end: kinds.len() }];
     for (i, kind) in kinds.iter().enumerate() {
@@ -95,7 +104,8 @@ fn has_key(kinds: &[Kind], region: &Region, key: &str) -> bool {
     kinds[region.start..region.end].iter().any(|k| matches!(k, Kind::Pair { key: k, .. } if k == key))
 }
 
-/// Splits `path` into (section, key).
+/// Splits `path` into (section, key). `None` section means top level; `None`
+/// overall means the path has no usable key.
 fn split_target(path: &str, kinds: &[Kind], regions: &[Region]) -> Option<(Option<String>, String)> {
     if let Some(rest) = path.strip_prefix('[') {
         let end = rest.find(']')?;
@@ -119,6 +129,8 @@ fn split_target(path: &str, kinds: &[Kind], regions: &[Region]) -> Option<(Optio
             best = Some((pos, exists));
         }
     }
+    // No existing section matches any split: the section to create is
+    // everything before the last dot.
     let pos = match best {
         Some((pos, _)) => pos,
         None => path.rfind('.')?,
@@ -128,6 +140,8 @@ fn split_target(path: &str, kinds: &[Kind], regions: &[Region]) -> Option<(Optio
 }
 
 fn apply_one(lines: &mut Lines, rep: &Replacement) {
+    // Reclassified for every replacement, since earlier ones may have added
+    // lines or sections.
     let kinds: Vec<Kind> = lines.lines.iter().map(|l| classify(&l.content)).collect();
     let regions = regions(&kinds);
     let Some((section, key)) = split_target(rep.key.trim(), &kinds, &regions) else {
@@ -155,6 +169,7 @@ fn apply_one(lines: &mut Lines, rep: &Replacement) {
     }
     let Some(new) = rep.text_for(None) else { return };
 
+    // A missing key goes into the first region with that section name.
     match targets.first() {
         Some(region) => {
             let entry = format!("{key}{}{}", separator_for(&kinds, Some(region)), single_line(&new));
@@ -162,7 +177,8 @@ fn apply_one(lines: &mut Lines, rep: &Replacement) {
             let at = match (last_pair, region.header) {
                 (Some(i), _) => i + 1,
                 (None, Some(header)) => header + 1,
-                // Top-level without any key.
+                // Top-level without any key: before the first section when
+                // there is one (at the very top of the file), else at the end.
                 (None, None) if regions.len() > 1 => 0,
                 (None, None) => lines.len(),
             };
@@ -171,6 +187,8 @@ fn apply_one(lines: &mut Lines, rep: &Replacement) {
         None => {
             // Missing section, only reachable with a section name.
             let Some(name) = section else { return };
+            // Separate the new section from the previous content by a blank
+            // line.
             if lines.lines.last().is_some_and(|l| !l.content.trim().is_empty()) {
                 lines.push(String::new());
             }
@@ -193,6 +211,7 @@ fn separator_for(kinds: &[Kind], region: Option<&Region>) -> String {
         .unwrap_or_else(|| "=".to_owned())
 }
 
+/// INI has no escape for line breaks: they become spaces.
 fn single_line(value: &str) -> String {
     value.replace(['\r', '\n'], " ")
 }

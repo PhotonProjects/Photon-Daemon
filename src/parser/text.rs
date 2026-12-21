@@ -66,6 +66,8 @@ impl Document {
 }
 
 /// Line terminator of the first line of `s` (`"\n"` when there is none).
+/// Re-serialised formats use it for every line; line based formats keep the
+/// existing terminators and only use it for added lines.
 pub(crate) fn detect_newline(s: &str) -> &'static str {
     match s.find('\n') {
         Some(i) if s[..i].ends_with('\r') => "\r\n",
@@ -74,6 +76,8 @@ pub(crate) fn detect_newline(s: &str) -> &'static str {
 }
 
 /// Converts the `\n` line endings produced by a serializer to `newline`.
+/// Existing `\r\n` pairs are normalised first so they are not turned into
+/// `\r\r\n`.
 pub(crate) fn with_newline(s: String, newline: &str) -> String {
     if newline == "\n" { s } else { s.replace("\r\n", "\n").replace('\n', newline) }
 }
@@ -89,6 +93,8 @@ pub(crate) struct Line {
 /// A file as a list of lines, rendered back byte for byte when untouched.
 pub(crate) struct Lines {
     pub lines: Vec<Line>,
+    /// Terminator given to inserted lines (the file's own, see
+    /// [`detect_newline`]).
     newline: &'static str,
 }
 
@@ -122,6 +128,9 @@ impl Lines {
     /// Inserts a new line before index `at` (`at == len()` appends).
     pub fn insert(&mut self, at: usize, content: String) {
         let at = at.min(self.lines.len());
+        // Appending after a last line without terminator: give that line one,
+        // otherwise both would be rendered on the same line. The new line is
+        // always terminated.
         if at == self.lines.len()
             && let Some(last) = self.lines.last_mut()
             && last.ending.is_empty()

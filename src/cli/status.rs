@@ -11,6 +11,8 @@ use crate::utils::human_bytes;
 pub fn run(cli: &Cli, a: &StatusArgs) -> Result<()> {
     let cfg = Config::load(&cli.config)?;
     let scheme = if cfg.api.ssl.enabled { "https" } else { "http" };
+    // A wildcard bind address is reached through IPv4 loopback; IPv6
+    // literals need brackets in a URL.
     let host = match cfg.api.host.as_str() {
         "0.0.0.0" | "::" | "" => "127.0.0.1".to_string(),
         h if h.contains(':') => format!("[{h}]"),
@@ -23,6 +25,7 @@ pub fn run(cli: &Cli, a: &StatusArgs) -> Result<()> {
             // The certificate is issued for the public hostname, not 127.0.0.1.
             .danger_accept_invalid_certs(true)
             .build()?;
+        // Authenticated like the Panel, with the node token.
         let get = |path: &str| client.get(format!("{base}{path}")).bearer_auth(&cfg.token).send();
         let system: serde_json::Value = get("/api/system?v=2")
             .await
@@ -52,6 +55,9 @@ pub fn run(cli: &Cli, a: &StatusArgs) -> Result<()> {
         println!("\n  {} server(s)\n", list.len());
         if !list.is_empty() {
             println!("  {:<10} {:<28} {:<10} {:>8} {:>12} {:>12}", "ID", "NAME", "STATE", "CPU", "MEMORY", "DISK");
+            // The ID column is the first group of the server UUID (the short id
+            // also used in SFTP usernames). CPU is a percentage of one core, so
+            // it can exceed 100.
             for s in list {
                 let uuid = s["configuration"]["uuid"].as_str().unwrap_or("");
                 let name: String = s["configuration"]["meta"]["name"].as_str().unwrap_or("").chars().take(28).collect();

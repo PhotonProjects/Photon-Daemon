@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use super::{Cli, ConfigureArgs};
 use crate::config::Config;
 
+/// Asks for a value on the terminal. Fails when stdin is not a terminal, so
+/// scripted runs must pass every value as a flag.
 fn prompt(label: &str, secret: bool) -> Result<String> {
     if !std::io::stdin().is_terminal() {
         bail!("missing --{} (no terminal available to prompt for it)", label.to_lowercase().replace(' ', "-"));
@@ -15,7 +17,8 @@ fn prompt(label: &str, secret: bool) -> Result<String> {
     print!("\x1b[1m{label}:\x1b[0m ");
     std::io::stdout().flush()?;
     if secret {
-        // Hide the input when possible.
+        // Hide the input when possible. If the read is interrupted (Ctrl-C),
+        // echo stays off until the user runs `stty echo` or `reset`.
         let _ = std::process::Command::new("stty").arg("-echo").status();
     }
     let mut line = String::new();
@@ -30,6 +33,7 @@ fn prompt(label: &str, secret: bool) -> Result<String> {
 pub fn run(cli: &Cli, a: &ConfigureArgs) -> Result<()> {
     if cli.config.exists() && !a.r#override {
         let answer = prompt(&format!("{} already exists, overwrite it? [y/N]", cli.config.display()), false)?;
+        // French answers (`o`, `oui`) are accepted too.
         if !matches!(answer.to_lowercase().as_str(), "y" | "yes" | "o" | "oui") {
             println!("Aborted, configuration left untouched.");
             return Ok(());
@@ -55,6 +59,8 @@ pub fn run(cli: &Cli, a: &ConfigureArgs) -> Result<()> {
         bail!("a node id and an API token are required");
     }
 
+    // Application API endpoint: it needs an application API key, not the
+    // node token (which is part of the answer).
     let url = format!("{panel}/api/application/nodes/{}/configuration", node.trim());
     let cfg: Config = super::block_on(async {
         let mut b = reqwest::Client::builder()
@@ -84,6 +90,7 @@ pub fn run(cli: &Cli, a: &ConfigureArgs) -> Result<()> {
                 body.chars().take(300).collect::<String>()
             ),
         }
+        // Both JSON and YAML bodies are accepted.
         let cfg: Config = if body.trim_start().starts_with('{') {
             serde_json::from_str(&body).context("invalid configuration returned by the panel")?
         } else {
@@ -94,9 +101,13 @@ pub fn run(cli: &Cli, a: &ConfigureArgs) -> Result<()> {
 
     let mut cfg = cfg;
     cfg.normalize();
+    // Fall back to the URL used for this request when the Panel did not
+    // include its own.
     if cfg.remote.is_empty() {
         cfg.remote = panel.clone();
     }
+    // Validation errors abort before anything is written; `save` replaces the
+    // file atomically with mode `0600`.
     let warnings = cfg.validate()?;
     cfg.save(&cli.config)?;
     println!("\x1b[1;32m✔\x1b[0m Configuration written to {}", cli.config.display());

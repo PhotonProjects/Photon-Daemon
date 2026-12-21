@@ -1,5 +1,9 @@
 //! `yaml` parser: path based replacements on a `serde_yaml` tree. Mapping
-//! order is kept; comments are lost on re-serialisation.
+//! order is kept; comments are lost on re-serialisation, and quoting and
+//! layout follow the serializer's style.
+//!
+//! Tagged values (`!custom`) are looked through, so paths traverse them. The
+//! tag of a container is kept, but a replaced value loses its tag.
 
 use anyhow::{Context as _, Result};
 use serde_yaml::{Mapping, Value};
@@ -94,6 +98,7 @@ impl Tree for Value {
         untag_mut(self).as_mapping_mut()?.iter_mut().find(|(k, _)| key_matches(k, key)).map(|(_, v)| v)
     }
 
+    // Keys created by replacements are always strings.
     fn insert_key(&mut self, key: &str, value: Self) -> Option<&mut Self> {
         let map = untag_mut(self).as_mapping_mut()?;
         map.insert(Value::String(key.to_owned()), value);

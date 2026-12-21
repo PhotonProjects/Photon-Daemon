@@ -15,7 +15,9 @@ fn section(out: &mut String, title: &str) {
     let _ = writeln!(out, "\n|\n| {title}\n| ------------------------------");
 }
 
-/// Masks secrets and (optionally) URLs from log lines.
+/// Masks secrets and (optionally) URLs from log lines. Only the node token,
+/// its id and the Panel URL are replaced; the configuration section prints
+/// no secrets and hides the endpoints itself.
 fn redact(line: &str, cfg: &Config, include_endpoints: bool) -> String {
     let mut l = line.to_string();
     if !cfg.token.is_empty() {
@@ -32,19 +34,25 @@ fn redact(line: &str, cfg: &Config, include_endpoints: bool) -> String {
 
 /// What to include in a diagnostics report.
 pub struct ReportOptions {
+    /// Show the Panel URL and the API host instead of `{redacted}`.
     pub include_endpoints: bool,
     pub include_logs: bool,
+    /// Number of daemon log lines to include.
     pub log_lines: usize,
 }
 
 /// Builds the diagnostics report. Used by the CLI and by `GET /api/diagnostics`.
-/// The Docker client must be connected for the Docker sections to be filled.
+/// Connects to Docker if needed (through the socket of the global
+/// configuration, which must therefore be set); when the engine is
+/// unreachable the report says so and leaves the Docker section out. Never
+/// fails: problems are written into the report.
 pub async fn report(cfg: &Config, config_path: &Path, o: &ReportOptions) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "Photon Daemon diagnostics — generated {}", chrono::Utc::now().to_rfc3339());
 
     section(&mut out, "Versions");
     let _ = writeln!(out, "Photon Daemon: v{}", crate::VERSION);
+    // Each Docker call is bounded so a hung engine cannot block the report.
     let docker_info = async {
         if crate::environment::docker::connect().await.is_err() {
             return None;
@@ -160,16 +168,22 @@ pub async fn report(cfg: &Config, config_path: &Path, o: &ReportOptions) -> Stri
 }
 
 pub fn run(cli: &Cli, a: &DiagnosticsArgs) -> Result<()> {
+    // A missing or unreadable configuration must not prevent the report:
+    // defaults are used instead. The global configuration is set because the
+    // Docker connection reads its socket path from it.
     let cfg = Config::load(&cli.config).unwrap_or_default();
     crate::config::set(cfg.clone());
     let opts =
         ReportOptions { include_endpoints: a.include_endpoints, include_logs: !a.no_logs, log_lines: a.log_lines };
     let out = super::block_on(report(&cfg, &cli.config, &opts));
 
+    // `--output` takes precedence over `--upload`.
     if let Some(path) = &a.output {
         std::fs::write(path, &out).with_context(|| format!("unable to write {}", path.display()))?;
         println!("Report written to {}", path.display());
     } else if a.upload {
+        // Hastebin API: `POST /documents` answers `{"key": "..."}` and the
+        // paste is served at `<paste_url>/<key>`.
         let url = super::block_on(async {
             let res = reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))

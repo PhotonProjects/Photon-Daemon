@@ -22,8 +22,13 @@ const MAX_CHANNELS: usize = 8;
 /// dropped. Requests are queued on the channel until it is read, a client
 /// flooding them must not be able to stall the connection.
 const MAX_REFUSED_REQUESTS: u32 = 16;
-/// Public keys remembered as rejected for a connection.
+/// Public keys remembered as rejected for a connection, so that offering the
+/// same key again does not cost another Panel request. The oldest entry is
+/// evicted first.
 const MAX_REJECTED_KEYS: usize = 16;
+/// Credentials longer than these limits (in bytes) are rejected without
+/// asking the Panel. The secret is the password, or the public key in
+/// `authorized_keys` format.
 const MAX_USERNAME_LEN: usize = 256;
 const MAX_SECRET_LEN: usize = 16 * 1024;
 
@@ -33,7 +38,9 @@ pub(crate) struct Shared {
     pub client: remote::Client,
     /// Unauthenticated connections per IP.
     pub authenticating: Arc<Counter<IpAddr>>,
-    /// Authenticated sessions per user.
+    /// Authenticated sessions per user, keyed by Panel user UUID (so sessions
+    /// on all servers of the user count together), or by SSH username when
+    /// the Panel did not send the UUID.
     pub sessions: Arc<Counter<String>>,
 }
 
@@ -41,26 +48,39 @@ pub(crate) struct Shared {
 /// that it can watch revocations.
 #[derive(Debug, Clone)]
 pub(crate) struct Identity {
+    /// Panel user UUID (empty if the Panel did not send it).
     pub user: String,
+    /// Server UUID.
     pub server: String,
 }
 
+/// A session channel opened by the client.
 struct OpenChannel {
     /// `None` once handed to the SFTP subsystem (or dropped).
     channel: Option<Channel<Msg>>,
+    /// Requests refused on this channel so far (see [`MAX_REFUSED_REQUESTS`]).
     refused: u32,
 }
 
+/// SSH handler of one connection. russh calls it from the connection task,
+/// one event at a time, so its state needs no locking.
 pub(crate) struct SshHandler {
     shared: Arc<Shared>,
     ip: IpAddr,
+    /// Random identifier of the connection, sent to the Panel with every
+    /// authentication request.
     session_id: String,
+    /// Client identification string captured by the stream wrapper of the
+    /// `server` module; empty if it could not be read.
     client_version: Arc<OnceLock<String>>,
     /// Held while the connection is not authenticated.
     authenticating: Option<Slot<IpAddr>>,
     /// Held while the session is authenticated.
     session_slot: Option<Slot<String>>,
+    /// Set once the Panel accepted the credentials. It never changes
+    /// afterwards: further authentication attempts are rejected.
     context: Option<Arc<SessionContext>>,
+    /// Consumed by `auth_succeeded`.
     identity_tx: Option<oneshot::Sender<Identity>>,
     /// `(username, key)` pairs already rejected on this connection.
     rejected_keys: Vec<(String, String)>,
@@ -111,11 +131,17 @@ impl SshHandler {
     }
 
     /// Validates credentials with the Panel and prepares the session.
+    ///
+    /// Every failure (bad credentials, Panel rate limit or outage, unknown or
+    /// suspended server, session limit) gives the client the same rejection;
+    /// the reason is only logged.
     async fn authenticate(&mut self, kind: SftpAuthType, user: &str, secret: String) -> Auth {
         let method = match kind {
             SftpAuthType::Password => "password",
             SftpAuthType::PublicKey => "publickey",
         };
+        // Already authenticated: a second login could switch to another
+        // server or user on the same connection.
         if self.context.is_some() {
             return Self::reject();
         }
@@ -157,6 +183,8 @@ impl SshHandler {
         }
         let user_key = if response.user.is_empty() { user.to_string() } else { response.user.clone() };
         let max = config::get().system.sftp.max_connections_per_user;
+        // The slot is taken before accepting, so concurrent logins of the same
+        // user cannot both pass the limit.
         let Some(slot) = self.shared.sessions.acquire(user_key, max) else {
             tracing::warn!(user, ip = %self.ip, server = %response.server, max, "sftp login refused: too many concurrent sessions for this user");
             return Self::reject();
@@ -213,6 +241,8 @@ impl russh::server::Handler for SshHandler {
             return Ok(Self::reject());
         }
         let auth = self.authenticate(SftpAuthType::PublicKey, user, key.clone()).await;
+        // Any failure is remembered, a Panel outage included: the key is not
+        // retried on this connection.
         if auth != Auth::Accept {
             self.remember_rejected_key(user, key);
         }
@@ -220,7 +250,8 @@ impl russh::server::Handler for SshHandler {
     }
 
     async fn auth_succeeded(&mut self, _session: &mut Session) -> Result<(), Self::Error> {
-        // The connection is no longer "authenticating".
+        // The connection is no longer "authenticating": its per IP slot is
+        // released, the per user slot taken in `authenticate` now applies.
         self.authenticating = None;
         if let (Some(ctx), Some(tx)) = (&self.context, self.identity_tx.take()) {
             let _ = tx.send(Identity { user: ctx.user_uuid.clone(), server: ctx.server_uuid().to_string() });
@@ -234,6 +265,8 @@ impl russh::server::Handler for SshHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // Channels stay in the map until the client closes them, SFTP channels
+        // included, so this caps channels open at the same time.
         if self.context.is_none() || self.channels.len() >= MAX_CHANNELS {
             reply.reject(russh::ChannelOpenFailure::ResourceShortage).await;
             return Ok(());
@@ -269,12 +302,17 @@ impl russh::server::Handler for SshHandler {
             (Some(ctx), "sftp") => ctx.clone(),
             _ => return self.refuse(channel, session, "subsystem"),
         };
+        // The channel was already handed to a subsystem (or dropped after too
+        // many refused requests).
         let Some(ch) = self.channels.get_mut(&channel).and_then(|c| c.channel.take()) else {
             session.channel_failure(channel)?;
             return Ok(());
         };
         session.channel_success(channel)?;
         tracing::debug!(user = %ctx.username, server = %ctx.server_uuid(), ip = %ctx.ip, "sftp subsystem started");
+        // `run_with_config` spawns the SFTP loop on its own task and returns at
+        // once, so this handler keeps serving the connection. The SFTP handler,
+        // with its open files, is dropped when the channel stream ends.
         russh_sftp::server::run_with_config(ch.into_stream(), SftpHandler::new(ctx), SftpHandler::config()).await;
         Ok(())
     }
@@ -342,7 +380,8 @@ impl russh::server::Handler for SshHandler {
     }
 
     async fn agent_request(&mut self, channel: ChannelId, _session: &mut Session) -> Result<bool, Self::Error> {
-        // russh replies with a failure when `false` is returned.
+        // russh replies with a failure when `false` is returned. The request
+        // is counted, but unlike `refuse` the channel is never dropped here.
         if let Some(c) = self.channels.get_mut(&channel) {
             c.refused += 1;
         }
@@ -355,6 +394,8 @@ impl russh::server::Handler for SshHandler {
         _signal: russh::Sig,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        // Signals expect no reply: they are ignored, but count towards the
+        // refusal limit like other requests.
         if let Some(c) = self.channels.get_mut(&channel) {
             c.refused += 1;
             if c.refused > MAX_REFUSED_REQUESTS {

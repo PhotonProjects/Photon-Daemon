@@ -45,7 +45,7 @@ impl Permission {
     }
 }
 
-/// Set of [`Permission`]s.
+/// Set of [`Permission`]s, stored as a bit mask.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Permissions(u8);
 
@@ -74,14 +74,21 @@ impl Permissions {
 }
 
 /// Everything the SFTP handler needs to know about an authenticated session.
+/// Built once at login and shared, read only, by every SFTP channel of the
+/// connection.
 pub(crate) struct SessionContext {
+    /// Server the credentials were validated for, resolved at login.
     pub server: Arc<Server>,
-    /// UUID of the Panel user.
+    /// UUID of the Panel user. Empty when the Panel response did not include
+    /// it.
     pub user_uuid: String,
     /// SSH username (`user.shortid`).
     pub username: String,
-    /// Remote IP address.
+    /// Remote IP address (IPv4-mapped IPv6 addresses are shown as IPv4), as
+    /// sent to the Panel and recorded in activity logs.
     pub ip: String,
+    /// File permissions granted at login. They are not refreshed: changes made
+    /// on the Panel only apply to new sessions, unless the session is revoked.
     pub permissions: Permissions,
 }
 
@@ -92,7 +99,8 @@ impl SessionContext {
 }
 
 /// Formats a public key the way it appears in `authorized_keys`
-/// (`ssh-ed25519 AAAA...`), without comment.
+/// (`ssh-ed25519 AAAA...`), without comment. This is the form sent to the
+/// Panel for public key authentication.
 pub(crate) fn authorized_key(key: &PublicKey) -> Option<String> {
     PublicKey::new(key.key_data().clone(), "").to_openssh().ok().map(|s| s.trim().to_string())
 }

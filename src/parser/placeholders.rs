@@ -25,6 +25,8 @@ use serde_json::Value;
 
 use super::{Context, value_to_text};
 
+/// `{{ root.path }}` with root `server`, `config` or `env`. The path cannot
+/// contain braces or whitespace; capture 1 is the expression without braces.
 static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\{\{\s*((?:server|config|env)\.[^{}\s]+)\s*\}\}").expect("placeholder regex is valid")
 });
@@ -64,6 +66,9 @@ pub(crate) fn resolve<'v>(expr: &str, ctx: &Context<'v>) -> Option<&'v Value> {
     }
 }
 
+/// Resolves `server.<rest>`. The `build.default.{ip,port}`, `build.memory` and
+/// `build.env.*` aliases always win; the short `build.{cpu,disk,io}` names
+/// are only tried when the direct lookup fails.
 fn resolve_server<'v>(rest: &str, server: &'v Value) -> Option<&'v Value> {
     match rest {
         "build.default.ip" => return lookup(server, "allocations.default.ip"),

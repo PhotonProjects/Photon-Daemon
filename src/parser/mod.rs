@@ -67,13 +67,18 @@ use crate::server::config::ConfigurationFileReplacement;
 pub struct Context<'a> {
     /// The server configuration (`settings` object) as JSON.
     pub server: &'a serde_json::Value,
-    /// The daemon configuration as JSON.
+    /// The daemon configuration as JSON, with secrets removed (the result
+    /// ends up in files readable by the server owner).
     pub config: &'a serde_json::Value,
 }
 
 /// Applies `replacements` to `content` using the parser named `parser`
 /// (`file`, `properties`, `ini`, `yaml`, `json`, `xml`). `content` is `None`
 /// when the file does not exist yet.
+///
+/// Errors (unknown parser, undecodable or unparsable document) concern the
+/// whole file: the caller then leaves it untouched. Individual replacements
+/// that cannot be used are skipped instead.
 pub fn apply(
     parser: &str,
     content: Option<&[u8]>,
@@ -130,6 +135,8 @@ impl ParserKind {
         }
     }
 
+    /// Line based parsers edit lines in place and accept non UTF-8 files
+    /// (decoded as Latin-1).
     fn is_line_based(self) -> bool {
         matches!(self, Self::File | Self::Properties | Self::Ini)
     }
@@ -138,8 +145,11 @@ impl ParserKind {
 /// When a replacement applies.
 #[derive(Debug)]
 pub(crate) enum Condition {
+    /// No `if_value`.
     Always,
+    /// `if_value`: exact comparison with the current textual value.
     Equals(String),
+    /// `if_value` = `regex:<expr>`, searched in the current textual value.
     Regex(Regex),
 }
 
@@ -175,6 +185,9 @@ impl Replacement {
                 None => Condition::Equals(v.to_owned()),
             },
         };
+        // With a regex condition the value is later used as a capture
+        // expansion template, where `$` is special: `$` coming from
+        // placeholder values must stay literal.
         let escape_dollar = matches!(condition, Condition::Regex(_));
         let (value, from_string) = match &raw.replace_with {
             Value::String(s) => (Value::String(placeholders::substitute(s, ctx, escape_dollar)), true),
@@ -195,6 +208,10 @@ impl Replacement {
         match &self.condition {
             Condition::Always => Some(value_to_text(&self.value)),
             Condition::Equals(expected) => (current? == expected).then(|| value_to_text(&self.value)),
+            // The regex is not anchored: it may match anywhere in the current
+            // value (`^...$` restricts it to the whole value). The result is
+            // the template expanded with the captures of the first match, and
+            // it replaces the whole current value, not only the matched part.
             Condition::Regex(re) => {
                 let caps = re.captures(current?)?;
                 Some(match &self.value {
@@ -240,7 +257,13 @@ pub(crate) fn typed_value(s: &str) -> Value {
         _ => {}
     }
     let digits = s.strip_prefix('-').unwrap_or(s);
+    // ASCII digits without a leading zero: `007` stays a string, since a
+    // number would lose the zeros.
     let plain = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) && (d == "0" || !d.starts_with('0'));
+    // Integers try `i64` first for negative values, then `u64` for the largest
+    // positive ones; anything bigger stays a string. Decimals (the `else`
+    // branch) must round-trip textually, so `1.20` (such as a version number)
+    // stays a string instead of becoming `1.2`.
     if plain(digits) {
         if let Ok(i) = s.parse::<i64>() {
             return Value::from(i);

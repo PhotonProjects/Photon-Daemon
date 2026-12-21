@@ -38,7 +38,8 @@ pub(crate) fn load_or_generate(path: &Path) -> Result<PrivateKey> {
     let pem = key.to_openssh(LineEnding::LF).context("unable to encode sftp host key")?;
 
     // Write to a temporary file then rename so a crash never leaves a
-    // truncated key behind.
+    // truncated key behind. A leftover from an earlier crash is removed first
+    // because `create_new` refuses to open an existing file.
     let tmp = path.with_extension("tmp");
     let _ = fs::remove_file(&tmp);
     let write = || -> std::io::Result<()> {
@@ -59,16 +60,21 @@ pub(crate) fn load_or_generate(path: &Path) -> Result<PrivateKey> {
     Ok(key)
 }
 
+/// Generates a new Ed25519 key from 32 bytes of the kernel CSPRNG.
 fn generate() -> Result<PrivateKey> {
     let mut seed = [0u8; 32];
     fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut seed))
         .context("unable to read random bytes for the sftp host key")?;
     let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+    // Clears the local copy of the seed; the key itself stays in memory for
+    // as long as the server runs.
     seed.fill(0);
     Ok(key)
 }
 
+/// Resets an existing key file to `0600` when group or others have any
+/// access to it. Failures are only logged: the key remains usable.
 fn restrict_permissions(path: &Path) {
     let Ok(meta) = fs::metadata(path) else { return };
     let mode = meta.permissions().mode() & 0o777;

@@ -79,7 +79,9 @@ enum Node {
     /// Entity or character reference, as in the source (`&amp;`).
     Ref(String),
     CData {
+        /// `<![CDATA[...]]>` as in the source.
         raw: String,
+        /// Literal content (CDATA needs no unescaping).
         content: String,
     },
     /// Comment, declaration, processing instruction or doctype, raw.
@@ -94,6 +96,7 @@ impl Node {
 
 #[derive(Debug)]
 struct Element {
+    /// Qualified name as written (`prefix:local`).
     name: String,
     /// Raw start tag: `<name attr="v">` or `<name/>`.
     start: String,
@@ -103,11 +106,17 @@ struct Element {
     end: String,
 }
 
+/// Parses `src` into top-level nodes. Mismatched or unclosed tags and
+/// malformed attributes are errors.
 fn parse(src: &str) -> Result<Vec<Node>> {
     let mut reader = Reader::from_str(src);
+    // A bare `&` (common in hand written game configs) is kept as text
+    // instead of failing the whole document.
     reader.config_mut().allow_dangling_amp = true;
     let position = |r: &Reader<&[u8]>| usize::try_from(r.buffer_position()).unwrap_or(usize::MAX);
 
+    // Open elements, innermost last; closed ones move into their parent's
+    // children, or into `top` at depth zero.
     let mut stack: Vec<Element> = Vec::new();
     let mut top = Vec::new();
     loop {
@@ -115,6 +124,7 @@ fn parse(src: &str) -> Result<Vec<Node>> {
         let event = reader
             .read_event()
             .map_err(|e| anyhow!("invalid XML document at byte {}: {e}", reader.error_position()))?;
+        // Every node keeps the exact source slice its event was read from.
         let raw = src.get(start..position(&reader)).unwrap_or_default().to_owned();
         let node = match event {
             Event::Start(e) => {
@@ -201,11 +211,16 @@ struct AttrSpan {
 }
 
 /// Scans the attributes of a raw start tag (`<name a="1" b='2'>`).
+///
+/// Attributes are edited in the raw tag so that quoting, spacing and order are
+/// kept. Tags come from documents already validated by [`check_attributes`],
+/// but the scanner also terminates on malformed input.
 fn scan_attributes(tag: &str) -> Vec<AttrSpan> {
     let bytes = tag.as_bytes();
     let len = bytes.len();
     let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
     let mut out = Vec::new();
+    // Skip `<` and the element name.
     let mut i = 1;
     while i < len && !is_ws(bytes[i]) && bytes[i] != b'/' && bytes[i] != b'>' {
         i += 1;
@@ -225,6 +240,8 @@ fn scan_attributes(tag: &str) -> Vec<AttrSpan> {
         while i < len && is_ws(bytes[i]) {
             i += 1;
         }
+        // A name without `=` is not a valid attribute: skip it. An empty name
+        // means a stray character, skipped to guarantee progress.
         if i >= len || bytes[i] != b'=' {
             if name.is_empty() {
                 i += 1;
@@ -256,6 +273,7 @@ fn scan_attributes(tag: &str) -> Vec<AttrSpan> {
 }
 
 impl Element {
+    /// A new, empty `<name/>` element.
     fn new(name: &str) -> Self {
         Self {
             name: name.to_owned(),
@@ -275,7 +293,11 @@ impl Element {
         self.start.get(span.value).map(unescape_or_raw)
     }
 
+    /// Sets an attribute in the raw start tag. Existing attributes keep their
+    /// quotes; unquoted ones get double quotes; new ones are added before the
+    /// closing `>` or `/>`.
     fn set_attribute(&mut self, name: &str, value: &str) {
+        // Full escaping (quotes included) is valid in either quote style.
         let escaped = escape(value);
         match self.find_attribute(name) {
             Some(span) if span.quoted => self.start.replace_range(span.value, &escaped),
@@ -305,6 +327,8 @@ impl Element {
         self.children.iter().position(|n| matches!(n, Node::Element(_))).unwrap_or(self.children.len())
     }
 
+    /// Unescaped leading content: text, references and CDATA before the first
+    /// child element. Comments are skipped.
     fn text(&self) -> String {
         let mut out = String::new();
         for node in &self.children[..self.leading_end()] {
@@ -317,6 +341,10 @@ impl Element {
         out
     }
 
+    /// Replaces the leading text nodes (text, references, CDATA) with a single
+    /// text node placed where the first one was (or first, if there was none).
+    /// Comments and child elements are kept. Only `<`, `>` and `&` need
+    /// escaping in text.
     fn set_text(&mut self, value: &str) {
         self.open();
         let end = self.leading_end();
@@ -331,6 +359,8 @@ impl Element {
     }
 
     /// Applies `rep` to the text or to `attribute`. Returns whether it applied.
+    /// A missing attribute has no current value, so only an unconditional
+    /// replacement creates it.
     fn set(&mut self, attribute: Option<&str>, rep: &Replacement) -> bool {
         match attribute {
             Some(name) => {
@@ -361,6 +391,9 @@ impl Element {
     /// of the new child.
     fn append_child(&mut self, child: Element, indent: &str, unit: &str, newline: &str) -> usize {
         self.open();
+        // Whitespace placed before the new child: the one preceding the last
+        // existing child element if it spans a line break, else a fresh line
+        // indented one level deeper than `self`.
         let separator = self
             .children
             .iter()
@@ -371,6 +404,8 @@ impl Element {
                 _ => None,
             })
             .unwrap_or_else(|| format!("{newline}{indent}{unit}"));
+        // Trailing whitespace before the end tag stays last, so the end tag
+        // keeps its indentation. Otherwise one is added for it.
         if matches!(self.children.last(), Some(Node::Text(t)) if is_blank(t)) {
             let at = self.children.len() - 1;
             self.children.insert(at, Node::Element(child));
@@ -424,9 +459,12 @@ struct Step {
     predicates: Vec<Predicate>,
 }
 
+/// Parsed `match` expression: a small XPath subset (see the module
+/// documentation).
 #[derive(Debug)]
 struct XPath {
     steps: Vec<Step>,
+    /// Target attribute; `None` targets the element text.
     attribute: Option<String>,
 }
 
@@ -460,6 +498,8 @@ impl XPath {
     fn parse(expr: &str) -> std::result::Result<Self, String> {
         let expr = expr.trim();
         let expr = expr.strip_prefix("./").or_else(|| expr.strip_prefix('/')).unwrap_or(expr);
+        // Without any `/` the path is dotted (`Root.Child.Leaf`, the style of
+        // the other parsers); with `/` present, dots belong to element names.
         let separator = if split_outside(expr, '/').len() > 1 { '/' } else { '.' };
         let mut steps = Vec::new();
         let mut attribute = None;
@@ -536,6 +576,8 @@ impl Step {
     }
 
     /// Indexes of the element nodes of `nodes` selected by this step.
+    /// Predicates apply in order, each to the result of the previous one, as
+    /// in XPath: `[@a][2]` is the second element having `a`.
     fn select(&self, nodes: &[Node]) -> Vec<usize> {
         let mut selected: Vec<usize> = nodes
             .iter()
@@ -647,6 +689,8 @@ fn create<'a>(doc: &'a mut Vec<Node>, steps: &[Step], unit: &str, newline: &str)
     }
 }
 
+/// Walks `steps` below `el`, reusing the first existing match of each step
+/// and appending the missing elements. `indent` is the indentation of `el`.
 fn create_in<'a>(
     el: &'a mut Element,
     steps: &[Step],
