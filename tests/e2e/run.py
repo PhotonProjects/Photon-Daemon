@@ -26,6 +26,9 @@ import traceback
 import uuid as uuidlib
 
 import requests
+import urllib3
+
+urllib3.disable_warnings()
 from websockets.sync.client import connect as ws_connect
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -723,6 +726,47 @@ def t_tls():
             assert tls.version() in ("TLSv1.2", "TLSv1.3"), tls.version()
 
 
+def t_acme():
+    """--auto-tls against Pebble, the ACME test server of Let's Encrypt (real HTTP-01 validation)."""
+    host = "node2.photon.test"
+    with open("/etc/hosts") as f:
+        if host not in f.read():
+            with open("/etc/hosts", "a") as w:
+                w.write("\n127.0.0.1 {}\n".format(host))
+    subprocess.run(["docker", "rm", "-f", "photon-e2e-pebble"], capture_output=True)
+    p = subprocess.run(["docker", "run", "-d", "--name", "photon-e2e-pebble", "--network", "host", "--add-host", host + ":127.0.0.1",
+                        "-e", "PEBBLE_VA_NOSLEEP=1", "ghcr.io/letsencrypt/pebble:latest", "-config", "/test/config/pebble-config.json"],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        log("    (pebble unavailable, skipped: {})".format(p.stderr.strip()[:120]))
+        return
+    try:
+        wait_for(lambda: port_open(14000), 30, what="pebble")
+        ca = os.path.join(WORK, "pebble.minica.pem")
+        subprocess.run(["docker", "cp", "photon-e2e-pebble:/test/certs/pebble.minica.pem", ca], check=True, capture_output=True)
+        stop_daemon("node2")
+        logf = open(os.path.join(WORK, "node2.out"), "ab")
+        PROCS["node2"] = subprocess.Popen([BIN, "-c", config_path("node2"), "--auto-tls", "--tls-hostname", host,
+                                           "--acme-directory", "https://localhost:14000/dir", "--acme-ca-root", ca,
+                                           "--acme-http-port", "5002"], stdout=logf, stderr=subprocess.STDOUT)
+        root = os.path.join(WORK, "pebble-root.pem")
+        hdr = {"Authorization": "Bearer " + NODES["node2"]["token"]}
+        url = "https://{}:8081/api/system".format(host)
+
+        def ok():
+            with open(root, "wb") as f:
+                f.write(requests.get("https://localhost:15000/roots/0", verify=False, timeout=5).content)
+            return requests.get(url, headers=hdr, verify=root, timeout=5).status_code == 200
+
+        wait_for(ok, 60, what="https with the ACME certificate")
+        cache = os.path.join(WORK, "node2", "lib", ".tls", host)
+        for name in ("fullchain.pem", "privkey.pem", "account.json"):
+            st = os.stat(os.path.join(cache, name))
+            assert st.st_mode & 0o077 == 0, name + " is readable by others"
+    finally:
+        subprocess.run(["docker", "rm", "-f", "photon-e2e-pebble"], capture_output=True)
+
+
 def sftp(node, user, password, batch, port=None):
     port = port or NODES[node]["sftp"]
     bf = os.path.join(WORK, "sftp-batch")
@@ -894,6 +938,7 @@ def main():
             ("transfer node1 -> node2", t_transfer),
             ("cli: status/logs/diagnostics", t_cli_runtime),
             ("tls api", t_tls),
+            ("tls: automatic certificate (ACME)", t_acme),
             ("footprint", t_footprint),
             ("graceful shutdown", t_shutdown),
         ]
