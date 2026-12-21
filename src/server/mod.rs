@@ -1,4 +1,10 @@
 //! Game servers managed by the daemon.
+//!
+//! A [`Server`] holds the configuration received from the Panel, its sandboxed filesystem,
+//! its event bus (consumed by websockets) and its process state. Its behaviour is split
+//! across submodules: `power` (start, stop, crash detection), `console` (output processing),
+//! `install`, `backup`, `transfer`, `download` (remote pulls) and `configfiles` (egg
+//! configuration files). [`Manager`] is the registry of every server on the node.
 
 pub mod backup;
 pub mod config;
@@ -37,11 +43,15 @@ use crate::{config as daemon_config, events};
 use self::config::{ProcessConfiguration, ServerConfiguration};
 use self::console::ConsoleState;
 
+/// Write half of the container attach stream.
 type Stdin = Pin<Box<dyn AsyncWrite + Send>>;
 
+/// Background tasks bound to the current container.
 #[derive(Default)]
 struct Tasks {
+    /// Reads the console output and handles the process exit (see `Server::attach`).
     attach: Option<JoinHandle<()>>,
+    /// Collects resource usage while the process runs.
     stats: Option<JoinHandle<()>>,
 }
 
@@ -53,33 +63,51 @@ impl Tasks {
     }
 }
 
+/// A game server of this node.
 pub struct Server {
     uuid: String,
+    /// Replaced as a whole when the Panel sends a new configuration. Readers clone the `Arc`
+    /// (see [`Server::config`]) so the lock is never held across an await.
     cfg: RwLock<Arc<ServerConfiguration>>,
     process: RwLock<Arc<ProcessConfiguration>>,
     fs: Filesystem,
     events: Bus,
+    /// Process state. A `watch` channel so that callers can wait for a transition (see
+    /// `wait_for_stop`); only changed through [`Server::set_state`].
     state: watch::Sender<ProcessState>,
+    /// Last usage sample. `state`, `disk_bytes` and `uptime` are filled in when read (see
+    /// [`Server::resources`]).
     resources: Mutex<ResourceUsage>,
-    /// Serialises start/stop/restart actions.
+    /// Serialises start/stop/restart actions. Exclusive operations (install, restore,
+    /// transfer) and the boot sequence take it too. Kill does not, so that it can interrupt
+    /// an action that holds it.
     power_lock: tokio::sync::Mutex<()>,
     /// Cancelled to abort the start in progress (kill, install, restore,
     /// transfer). Replaced by every start/restart.
     start_cancel: Mutex<CancellationToken>,
+    /// `None` while no container is attached. A tokio mutex because writes are awaited.
     stdin: tokio::sync::Mutex<Option<Stdin>>,
+    /// Busy flags of the exclusive operations. Each is set before its operation waits for
+    /// `power_lock`, which is why power actions check them again once they hold the lock.
     installing: AtomicBool,
     transferring: AtomicBool,
     restoring: AtomicBool,
     /// Set when the daemon asked the process to stop, so that its exit is not
     /// treated as a crash.
     stop_requested: AtomicBool,
+    /// Time of the last automatic restart after a crash, used to stop restart loops.
     last_crash: Mutex<Option<Instant>>,
+    /// Start time of the container as reported by Docker, for the uptime. `None` while no
+    /// process runs.
     started_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     console: ConsoleState,
     tasks: Mutex<Tasks>,
-    /// Websocket token identifiers revoked by the Panel.
+    /// Websocket token identifiers revoked by the Panel, mapped to the time of the denial
+    /// (Unix seconds).
     denied_jtis: Mutex<HashMap<String, i64>>,
+    /// `None` only for test instances.
     client: Option<remote::Client>,
+    /// Shared with the [`Manager`]: wakes the task that persists `states.json`.
     states_notify: Arc<Notify>,
     /// Cancelled when the server is deleted from the node.
     ctx: CancellationToken,
@@ -167,6 +195,7 @@ impl Server {
         self.uuid.split('-').next().unwrap_or(&self.uuid)
     }
 
+    /// Snapshot of the server configuration; it does not change if the Panel sends a new one.
     pub fn config(&self) -> Arc<ServerConfiguration> {
         self.cfg.read().expect("server config lock poisoned").clone()
     }
@@ -242,6 +271,9 @@ impl Server {
     }
 
     /// Updates the process state, notifying websockets and persisting it.
+    ///
+    /// Does nothing when the state is unchanged. Going offline also clears the live usage
+    /// figures so that a stopped server does not keep reporting its last sample.
     pub fn set_state(&self, next: ProcessState) {
         let changed = self.state.send_if_modified(|cur| {
             if *cur == next {
@@ -269,6 +301,10 @@ impl Server {
     }
 
     /// Snapshot of the resource usage.
+    ///
+    /// The uptime is computed at read time from the container start time while the process
+    /// is starting, running or stopping. Without a limit reported by the container, the
+    /// configured limit (overhead included) is used.
     pub fn resources(&self) -> ResourceUsage {
         let mut r = self.resources.lock().expect("resources lock poisoned").clone();
         r.state = self.state();
@@ -294,6 +330,9 @@ impl Server {
     }
 
     /// Replaces the configuration with data coming from the Panel.
+    ///
+    /// The running container is not touched: [`Server::sync`] applies the new resource limits
+    /// live, everything else takes effect when the container is recreated on the next start.
     pub fn update_configuration(&self, raw: &RawServerData) -> Result<()> {
         let (cfg, process) = decode(raw)?;
         self.fs.set_disk_limit(cfg.build.disk_bytes());
@@ -315,10 +354,13 @@ impl Server {
         let was_suspended = self.is_suspended();
         self.update_configuration(&raw)?;
         if self.is_suspended() && !was_suspended {
+            // Closes every websocket and SFTP session of the server.
             events::revoke(events::Revocation { user: None, servers: vec![self.uuid.clone()], jtis: vec![] });
             if self.state() != ProcessState::Offline {
                 tracing::info!(server = %self.uuid, "server has been suspended, stopping it");
                 self.cancel_start();
+                // Spawned because this may run inside a power action that holds `power_lock`.
+                // The stop is the egg's graceful stop; it is not escalated to a kill.
                 let me = self.clone();
                 tokio::spawn(async move {
                     let wait = Some(std::time::Duration::from_secs(120));
@@ -348,6 +390,8 @@ impl Server {
         let now = chrono::Utc::now().timestamp();
         {
             let mut d = self.denied_jtis.lock().expect("jti lock poisoned");
+            // Websocket tokens live for minutes, so denials older than an hour can no longer
+            // match a valid token and are dropped.
             d.retain(|_, at| now - *at < 3600);
             for j in &jtis {
                 d.insert(j.clone(), now);
@@ -377,6 +421,10 @@ impl Server {
     }
 }
 
+/// Decodes the settings and process configuration sent by the Panel.
+///
+/// The UUID inside the settings wins over the one of the envelope. It must be a valid UUID
+/// because it is used as a path component and as the container name.
 fn decode(raw: &RawServerData) -> Result<(ServerConfiguration, ProcessConfiguration)> {
     let mut cfg: ServerConfiguration =
         serde_json::from_value(raw.settings.clone()).context("invalid server settings received from the panel")?;

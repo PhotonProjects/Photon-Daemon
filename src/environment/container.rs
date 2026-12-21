@@ -1,4 +1,8 @@
-//! Builds Docker container definitions for servers.
+//! Builds Docker container definitions for servers: environment, port bindings, mounts,
+//! resource limits and the hardening options applied to every server container.
+//!
+//! The container is recreated from these definitions on every start, so changes made in the
+//! Panel take effect on the next boot (resource limits can also be updated live).
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -31,6 +35,10 @@ pub const CONTAINER_DATA_PATH: &str = "/home/container";
 const RESERVED_ENV: &[&str] = &["STARTUP", "SERVER_MEMORY", "SERVER_IP", "SERVER_PORT"];
 
 /// Environment variables passed to the server process.
+///
+/// The node's `TZ` always wins over the egg's. The reserved variables come last, from the
+/// server definition: `STARTUP` (startup command), `SERVER_MEMORY` (MiB, without overhead),
+/// and `SERVER_IP`/`SERVER_PORT` (default allocation).
 pub fn environment_variables(cfg: &ServerConfiguration, c: &Config) -> Vec<String> {
     let mut env = Vec::with_capacity(cfg.environment.len() + 5);
     env.push(format!("TZ={}", c.system.timezone));
@@ -46,7 +54,9 @@ pub fn environment_variables(cfg: &ServerConfiguration, c: &Config) -> Vec<Strin
     env
 }
 
-/// User the container processes run as.
+/// User the container processes run as, as `uid:gid`. In rootless mode the IDs configured for
+/// the inside of the container are used, since the rootless engine remaps them to the
+/// unprivileged user running it.
 pub fn container_user(c: &Config) -> String {
     if c.system.user.rootless.enabled {
         format!("{}:{}", c.system.user.rootless.container_uid, c.system.user.rootless.container_gid)
@@ -56,6 +66,10 @@ pub fn container_user(c: &Config) -> String {
 }
 
 /// Port bindings for every allocation, TCP and UDP.
+///
+/// Returns the binding map and the exposed `port/proto` keys. Each port is published 1:1 (same
+/// port inside and outside) on its allocation IP, for both protocols since the Panel does not
+/// say which one the game uses.
 pub fn port_bindings(cfg: &ServerConfiguration, c: &Config) -> (PortMap, Vec<String>) {
     let mut bindings: PortMap = HashMap::new();
     let mut exposed = BTreeSet::new();
@@ -89,18 +103,27 @@ fn bind(source: impl Into<String>, target: impl Into<String>, read_only: bool) -
 }
 
 /// Returns true when `source` is inside one of the allowed mount directories.
+///
+/// The check is lexical: any `..` is refused outright and symlinks are not resolved, so a
+/// symlink inside an allowed directory still mounts its target (mount sources are defined by
+/// Panel administrators, not by users).
 fn mount_allowed(source: &str, allowed: &[String]) -> bool {
     let src = Path::new(source);
     if !src.is_absolute() || source.contains("..") {
         return false;
     }
     allowed.iter().any(|a| {
+        // `Path::starts_with` compares whole components: `/srv/sharedx` is not inside
+        // `/srv/shared`.
         let a = a.trim_end_matches('/');
         !a.is_empty() && (source == a || src.starts_with(a))
     })
 }
 
 /// Writes (once) the per-server machine-id file and returns its path.
+///
+/// The ID is the 32 hex digits of the server UUID, so it is unique per server and stable
+/// across container recreations. An existing file is never rewritten.
 fn machine_id_file(uuid: &str, c: &Config) -> Result<PathBuf> {
     let dir = Path::new(&c.system.machine_id.directory);
     std::fs::create_dir_all(dir).with_context(|| format!("unable to create {}", dir.display()))?;
@@ -115,6 +138,10 @@ fn machine_id_file(uuid: &str, c: &Config) -> Result<PathBuf> {
 }
 
 /// Mounts of a server container.
+///
+/// The data directory always comes first. Extra mounts outside `allowed_mounts` are skipped
+/// with a warning instead of failing the start. The node-wide `passwd`/`group` files let the
+/// image resolve the non-root UID the process runs as.
 pub fn mounts(cfg: &ServerConfiguration, data_dir: &Path, c: &Config) -> Vec<Mount> {
     let mut out = vec![bind(data_dir.to_string_lossy(), CONTAINER_DATA_PATH, false)];
     for m in &cfg.mounts {
@@ -141,26 +168,37 @@ pub fn mounts(cfg: &ServerConfiguration, data_dir: &Path, c: &Config) -> Vec<Mou
     out
 }
 
-/// Resource limits shared by server and installer containers.
+/// Resource limits of a server container. Also used to update the limits of a running
+/// container in place; installer containers compute their own limits.
+///
+/// A limit of 0 (memory, CPU) means unlimited and leaves the corresponding fields unset.
 pub fn resource_limits(cfg: &ServerConfiguration, c: &Config, host: &mut HostConfig) {
     let b = &cfg.build;
     if b.memory_limit > 0 {
+        // The hard limit includes the overhead multiplier (runtimes such as the JVM use more
+        // than their heap); the soft reservation is the memory of the plan itself.
         host.memory = Some(b.bounded_memory_bytes());
         host.memory_reservation = Some(b.memory_bytes());
         host.memory_swap = Some(b.converted_swap());
     }
     if b.cpu_limit > 0 {
+        // `cpu_limit` is a percentage of one core: over a 100 ms period, 100 % is a quota of
+        // 100 000 µs, i.e. one full core.
         host.cpu_quota = Some(b.cpu_limit * 1000);
         host.cpu_period = Some(100_000);
     }
+    // Same CPU weight for every server (Docker's default).
     host.cpu_shares = Some(1024);
+    // Docker only accepts block I/O weights from 10 to 1000; other values keep the default.
     if (10..=1000).contains(&b.io_weight) {
         host.blkio_weight = Some(b.io_weight);
     }
+    // Ignored by Docker on cgroup v2 hosts, where the OOM killer cannot be disabled.
     host.oom_kill_disable = Some(b.oom_disabled());
     if c.docker.container_pid_limit > 0 {
         host.pids_limit = Some(c.docker.container_pid_limit);
     }
+    // Pins the process to the listed cores (cpuset syntax such as `0-3,6`).
     if !b.threads.trim().is_empty() {
         host.cpuset_cpus = Some(b.threads.trim().to_string());
     }
@@ -172,6 +210,8 @@ pub async fn server_container(cfg: &ServerConfiguration, data_dir: &Path) -> Res
     let (port_bindings, exposed) = port_bindings(cfg, &c);
 
     let mut network_mode = c.docker.network.mode().to_string();
+    // Wildcard and loopback allocations have no usable source address, so those servers stay
+    // on the default network even with `force_outgoing_ip`.
     let default_ip = cfg.allocations.default.ip.as_str();
     if cfg.allocations.force_outgoing_ip
         && !default_ip.is_empty()
@@ -181,6 +221,8 @@ pub async fn server_container(cfg: &ServerConfiguration, data_dir: &Path) -> Res
         network_mode = crate::environment::docker::ensure_outgoing_ip_network(default_ip).await?;
     }
 
+    // `tmpfs_size` is in MiB. With a read-only root filesystem, `/tmp` and the data mount
+    // are the only writable locations.
     let mut tmpfs = HashMap::new();
     tmpfs.insert("/tmp".to_string(), format!("rw,exec,nosuid,size={}M", c.docker.tmpfs_size.max(1)));
 
@@ -204,6 +246,8 @@ pub async fn server_container(cfg: &ServerConfiguration, data_dir: &Path) -> Res
     }
     resource_limits(cfg, &c, &mut host);
 
+    // Same labels as Wings, for external tools that filter containers by them. Inserted after
+    // the Panel labels so that those cannot override them.
     let mut labels: HashMap<String, String> = cfg.labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     labels.insert("Service".into(), c.app_name.clone());
     labels.insert("ContainerType".into(), "server_process".into());
@@ -218,6 +262,7 @@ pub async fn server_container(cfg: &ServerConfiguration, data_dir: &Path) -> Res
         open_stdin: Some(true),
         tty: Some(true),
         exposed_ports: Some(exposed),
+        // The `~` prefix (local-only image) is a daemon convention unknown to Docker.
         image: Some(cfg.container.image.trim_start_matches('~').to_string()),
         env: Some(environment_variables(cfg, &c)),
         labels: Some(labels),

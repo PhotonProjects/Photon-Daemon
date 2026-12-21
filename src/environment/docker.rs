@@ -1,4 +1,7 @@
 //! Thin wrappers around the Docker API.
+//!
+//! The daemon talks to a single Docker engine through one shared client (see [`connect`]).
+//! This module also owns the daemon network, image pulls and console history.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -12,16 +15,23 @@ use futures_util::StreamExt;
 
 use crate::config;
 
+/// Client shared by the whole daemon, set by [`connect`].
 static DOCKER: OnceLock<Docker> = OnceLock::new();
 
 /// Connects to the Docker daemon (once) and returns the shared client.
 ///
 /// The API version is negotiated with the engine so that older Docker
 /// releases (which reject clients newer than what they support) keep working.
+///
+/// Every request must receive its response headers within 120 seconds. Streamed bodies
+/// (attach, logs, stats, pull progress) are not bounded by that timeout, but calls whose
+/// response only comes once the operation is over (such as `stop_container`) fail with a
+/// timeout error when the engine takes longer.
 pub async fn connect() -> Result<&'static Docker> {
     if let Some(d) = DOCKER.get() {
         return Ok(d);
     }
+    // Concurrent first calls may each build a client; only the first one stored is kept.
     let socket = config::get().docker.socket_path();
     let docker = Docker::connect_with_unix(&socket, 120, bollard::API_DEFAULT_VERSION)
         .with_context(|| format!("unable to connect to docker socket {socket}"))?
@@ -43,6 +53,10 @@ pub fn is_not_found(e: &bollard::errors::Error) -> bool {
 }
 
 /// Creates the daemon network if it does not exist yet.
+///
+/// An existing network is never reconfigured to match `config.yml`. Only
+/// `docker.network.interface` is aligned with its real IPv4 gateway, because that address is
+/// where loopback allocations are bound and what `{{config.docker.interface}}` expands to.
 pub async fn ensure_network() -> Result<()> {
     let docker = client();
     let cfg = config::get();
@@ -67,6 +81,7 @@ pub async fn ensure_network() -> Result<()> {
     }
 
     tracing::info!(name = %net.name, driver = %net.driver, "creating docker network");
+    // Bridge driver options. The host interface is always named `photon0`.
     let mut options = HashMap::new();
     options.insert("encryption".to_string(), "false".to_string());
     options.insert("com.docker.network.bridge.default_bridge".to_string(), "false".to_string());
@@ -96,6 +111,7 @@ pub async fn ensure_network() -> Result<()> {
         ipam: Some(Ipam { driver: Some("default".into()), config: Some(ipam_cfg), options: None }),
         ..Default::default()
     };
+    // The bridge options above mean nothing to these drivers, so they are not sent.
     if net.driver != "host" && net.driver != "overlay" && net.driver != "weavemesh" {
         req.options = Some(options);
     }
@@ -111,12 +127,17 @@ pub async fn ensure_network() -> Result<()> {
         res = docker.create_network(req).await;
     }
     res.context("unable to create docker network")?;
+    // Only updated in memory: the next boot finds the network and persists its gateway.
     let gw = net.interfaces.v4.gateway.clone();
     config::update(|c| c.docker.network.interface = gw);
     Ok(())
 }
 
 /// Ensures the per-IP network used by `force_outgoing_ip` exists and returns its name.
+///
+/// Traffic leaving containers on this bridge is source-NATed to `ip`
+/// (`com.docker.network.host_ipv4`), so the server reaches the internet from its allocation
+/// address. The network is named after the address and shared by every server using it.
 pub async fn ensure_outgoing_ip_network(ip: &str) -> Result<String> {
     let docker = client();
     let name = format!("ip-{}", ip.replace(['.', ':'], "-"));
@@ -141,7 +162,8 @@ pub async fn ensure_outgoing_ip_network(ip: &str) -> Result<String> {
     Ok(name)
 }
 
-/// Splits `image` into (repository, tag).
+/// Splits `image` into (repository, tag). A digest suffix (`@sha256:...`) is discarded and a
+/// missing tag defaults to `latest`.
 fn split_image(image: &str) -> (&str, &str) {
     // A ':' after the last '/' is a tag separator, otherwise it is a port.
     let image = image.split('@').next().unwrap_or(image);
@@ -152,6 +174,9 @@ fn split_image(image: &str) -> (&str, &str) {
 }
 
 /// Finds registry credentials matching the image.
+///
+/// A registry matches when its configured host is a plain string prefix of the image
+/// reference. When several hosts match, the one used depends on map iteration order.
 fn credentials_for(image: &str) -> Option<DockerCredentials> {
     let cfg = config::get();
     cfg.docker.registries.iter().find(|(host, _)| image.starts_with(host.as_str())).map(|(host, r)| DockerCredentials {
@@ -175,7 +200,8 @@ pub async fn pull_image(image: &str, mut progress: impl FnMut(&str)) -> Result<(
     if image.trim().is_empty() {
         bail!("no docker image configured for this server");
     }
-    // Images with a digest or the special "~" prefix are only used locally.
+    // Images with the special "~" prefix are local only: never pulled, they must already
+    // exist. A digest is not treated specially: `split_image` drops it and the tag is pulled.
     if let Some(local) = image.strip_prefix('~') {
         if image_exists(local).await {
             return Ok(());
@@ -191,6 +217,8 @@ pub async fn pull_image(image: &str, mut progress: impl FnMut(&str)) -> Result<(
     while let Some(item) = stream.next().await {
         match item {
             Ok(info) => {
+                // Once the progress stream has started, the engine reports failures as an
+                // `errorDetail` entry instead of an HTTP error status.
                 if let Some(e) = info.error_detail.and_then(|d| d.message) {
                     error = Some(e);
                     break;
@@ -227,7 +255,8 @@ pub async fn pull_image(image: &str, mut progress: impl FnMut(&str)) -> Result<(
     Ok(())
 }
 
-/// Returns the last `tail` lines written by a container.
+/// Returns the last `tail` lines written by a container (console history). A container that
+/// does not exist yields an empty history rather than an error.
 pub async fn container_logs(name: &str, tail: u32) -> Result<Vec<String>> {
     let opts = LogsOptions { stdout: true, stderr: true, tail: tail.to_string(), ..Default::default() };
     let mut stream = client().logs(name, Some(opts));

@@ -1,4 +1,8 @@
 //! Rewrites the configuration files declared by the egg before each boot.
+//!
+//! Each file is read through the sandboxed filesystem, transformed by [`crate::parser`] and
+//! written back only when its content changed. A missing file is handed to the parser as
+//! absent, which may create it from the replacements.
 
 use std::sync::Arc;
 
@@ -9,7 +13,8 @@ use crate::config;
 use crate::filesystem::FsError;
 use crate::parser;
 
-/// Configuration files larger than this are not parsed.
+/// Configuration files larger than this (in bytes) are not parsed, since they are loaded in
+/// memory as a whole.
 const MAX_CONFIG_FILE: u64 = 16 * 1024 * 1024;
 
 impl Server {
@@ -20,6 +25,8 @@ impl Server {
         if process.configs.is_empty() {
             return;
         }
+        // Sources of the `{{server.*}}` and `{{config.*}}` placeholders. `as_json` strips the
+        // node secrets, since the rewritten files are readable by the server owner.
         let server_json = serde_json::to_value(&*self.config()).unwrap_or_default();
         let config_json = config::get().as_json();
         for file in &process.configs {
@@ -56,6 +63,8 @@ impl Server {
             if current.as_deref() == Some(updated.as_slice()) {
                 continue;
             }
+            // Ignores the egg denylist, which often protects these very files from users. The
+            // sandbox and the disk quota still apply.
             if let Err(e) = self.fs.write_file_trusted(&file.file, updated.as_slice()).await {
                 tracing::warn!(server = %self.uuid, file = %file.file, error = %e, "unable to write configuration file");
             } else {

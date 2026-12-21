@@ -1,4 +1,7 @@
 //! Registry of the servers present on this node.
+//!
+//! The manager also restores the servers after a daemon restart, persists their states to
+//! `states.json` for the next boot, and deletes servers.
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -16,11 +19,17 @@ use crate::environment::ProcessState;
 use crate::events::{self, Event};
 use crate::remote::{self, RawServerData};
 
+/// Servers of the node, keyed by UUID.
 pub struct Manager {
+    /// A std lock: never held across an await.
     servers: RwLock<HashMap<String, Arc<Server>>>,
+    /// `None` only for the default instance used by tests.
     client: Option<remote::Client>,
+    /// Shared with every server; wakes the task persisting `states.json`.
     states_notify: Arc<Notify>,
+    /// Remote downloads in progress, for every server.
     pub downloads: Arc<Downloads>,
+    /// Transfers in progress, for every server.
     pub transfers: Transfers,
 }
 
@@ -41,6 +50,7 @@ impl Manager {
         Arc::new(Self { client: Some(client), ..Default::default() })
     }
 
+    /// Panel client. Panics on the default (test) instance.
     pub fn client(&self) -> &remote::Client {
         self.client.as_ref().expect("manager created without panel client")
     }
@@ -49,6 +59,7 @@ impl Manager {
         self.servers.read().expect("servers lock poisoned").get(uuid).cloned()
     }
 
+    /// Every server, sorted by UUID.
     pub fn all(&self) -> Vec<Arc<Server>> {
         let mut v: Vec<_> = self.servers.read().expect("servers lock poisoned").values().cloned().collect();
         v.sort_by(|a, b| a.uuid().cmp(b.uuid()));
@@ -71,6 +82,9 @@ impl Manager {
     }
 
     /// Builds a server instance from Panel data and registers it.
+    ///
+    /// A server that is already registered keeps its instance (and so its process, tasks
+    /// and state); only its configuration is replaced.
     pub fn add(&self, raw: RawServerData) -> Result<Arc<Server>> {
         if let Some(existing) = self.get(&raw.uuid) {
             existing.update_configuration(&raw)?;
@@ -94,7 +108,8 @@ impl Manager {
         s
     }
 
-    /// Loads every server assigned to this node from the Panel.
+    /// Loads every server assigned to this node from the Panel. A server whose definition is
+    /// invalid is logged and skipped; only a failure to fetch the list is an error.
     pub async fn load_from_panel(&self) -> Result<()> {
         let per_page = config::get().remote_query.boot_servers_per_page;
         let started = std::time::Instant::now();
@@ -118,7 +133,11 @@ impl Manager {
 
     /// Restores the state of every server after a daemon (re)start: running
     /// containers are re-attached, servers that were running are started.
+    ///
+    /// Returns once every server was handled; at most 8 are handled at once so that Docker
+    /// and the Panel are not flooded on large nodes.
     pub async fn boot(self: &Arc<Self>) {
+        // States saved by the previous run of the daemon.
         let previous = read_states();
         let sem = Arc::new(Semaphore::new(8));
         let mut set = tokio::task::JoinSet::new();
@@ -139,6 +158,8 @@ impl Manager {
                 let running = s.container_running().await;
                 if running {
                     let attached = s.reattach().await;
+                    // Released before acting further: power actions take `power_lock`
+                    // themselves.
                     drop(guard);
                     if s.is_suspended() {
                         tracing::info!(server = %s.uuid(), "server is suspended but running, stopping it");
@@ -152,6 +173,8 @@ impl Manager {
                         }
                     }
                 } else if prev.is_active() && !s.is_suspended() {
+                    // Only servers that were starting or running are started again; a server
+                    // that was stopping counts as stopped.
                     drop(guard);
                     tracing::info!(server = %s.uuid(), state = %prev, "server was running before the daemon stopped, starting it");
                     if let Err(e) = s.handle_power_action(super::PowerAction::Start, Some(Duration::from_secs(30))).await {
@@ -185,6 +208,9 @@ impl Manager {
     }
 
     /// Persists server states whenever they change (debounced).
+    ///
+    /// `notify_one` stores at most one permit, so the changes made during the 500 ms delay
+    /// and the write are coalesced into the next write. A last write happens on shutdown.
     pub fn spawn_state_persistence(self: &Arc<Self>, shutdown: CancellationToken) {
         let me = self.clone();
         tokio::spawn(async move {
@@ -200,6 +226,8 @@ impl Manager {
         });
     }
 
+    /// Writes `states.json` through a temporary file and a rename, so that a crash never
+    /// leaves a truncated file behind.
     pub fn persist_states(&self) {
         // The periodic task and the shutdown path may persist concurrently;
         // they share the temporary file, so serialize them.
@@ -219,8 +247,13 @@ impl Manager {
     }
 
     /// Deletes a server: kills its processes, removes its containers and data.
+    ///
+    /// The data directory is removed in the background; the call does not wait for it. Local
+    /// backups are left to the caller.
     pub async fn delete(&self, uuid: &str) -> Result<()> {
         let Some(s) = self.get(uuid) else { return Ok(()) };
+        // First, so that the exit of the killed process is neither handled as a crash nor
+        // re-attached, and so that the websockets of the server close.
         s.ctx.cancel();
         s.events().publish(Event::Deleted);
         events::revoke(events::Revocation { user: None, servers: vec![uuid.to_string()], jtis: vec![] });
@@ -266,6 +299,8 @@ impl Manager {
     }
 }
 
+/// Reads the states saved by the previous run. A missing or corrupted file yields an empty
+/// map, so every server is then treated as previously offline.
 fn read_states() -> HashMap<String, ProcessState> {
     let path = config::get().states_file();
     match std::fs::read(&path) {

@@ -1,4 +1,8 @@
 //! Console output processing: line splitting, throttling and startup detection.
+//!
+//! The attach stream is split into lines. Each line is checked against the egg's startup
+//! (`done`) matchers, then rate limited before being broadcast to websockets. All of this runs
+//! inline in the attach task, so it must stay cheap and never block.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
@@ -13,11 +17,13 @@ use super::config::ProcessConfiguration;
 use crate::config::{self, ConsoleThrottles};
 use crate::environment::ProcessState;
 
-/// Longest line forwarded as a single message.
+/// Longest line forwarded as a single message, in bytes; longer lines are split.
 const MAX_LINE: usize = 32 * 1024;
 /// Delay after which an incomplete line (prompts, progress bars) is flushed.
 const PARTIAL_FLUSH: Duration = Duration::from_millis(80);
 
+/// A `done` entry of the egg: a plain substring, or a regular expression when the entry is
+/// prefixed with `regex:`.
 enum Matcher {
     Literal(String),
     Regex(Regex),
@@ -32,6 +38,8 @@ impl Matcher {
     }
 }
 
+/// Compiles the `done` entries. An invalid regex is skipped with a warning so that it does not
+/// disable the other entries.
 fn compile(process: &ProcessConfiguration) -> Vec<Matcher> {
     process
         .startup
@@ -50,14 +58,20 @@ fn compile(process: &ProcessConfiguration) -> Vec<Matcher> {
         .collect()
 }
 
+/// Fixed-window limiter of the console output: at most `throttles.lines` lines and
+/// `throttles.byte_limit()` bytes per `line_reset_interval` milliseconds. Lines over the
+/// limit are dropped, not delayed.
 #[derive(Default)]
 struct Throttle {
     window_start: Option<Instant>,
     lines: u64,
     bytes: u64,
+    /// The throttling notice was already sent during the current window.
     warned: bool,
 }
 
+/// Outcome of [`Throttle::check`]. `DropAndWarn` is returned once per window, for the first
+/// dropped line.
 enum Decision {
     Allow,
     Drop,
@@ -93,6 +107,7 @@ impl Throttle {
 
 /// Per-server console state.
 pub struct ConsoleState {
+    /// Behind an `Arc` so that matching runs on a clone, without holding the lock.
     matchers: RwLock<Arc<Vec<Matcher>>>,
     strip_ansi: RwLock<bool>,
     throttle: Mutex<Throttle>,
@@ -107,11 +122,14 @@ impl ConsoleState {
         }
     }
 
+    /// Applies a new process configuration from the Panel. The throttle window is kept.
     pub fn update(&self, process: &ProcessConfiguration) {
         *self.matchers.write().expect("matcher lock poisoned") = Arc::new(compile(process));
         *self.strip_ansi.write().expect("strip lock poisoned") = process.startup.strip_ansi;
     }
 
+    /// Returns true when `line` marks the end of the startup. Without any matcher this is
+    /// always false, so such a server stays `starting` until it stops.
     fn is_done(&self, line: &str) -> bool {
         let matchers = self.matchers.read().expect("matcher lock poisoned").clone();
         if matchers.is_empty() {
@@ -156,6 +174,10 @@ impl Server {
 
 /// Reads a Docker output stream and calls `on_line` for every complete line.
 /// Incomplete lines are flushed after a short delay so that prompts show up.
+///
+/// A flushed partial line and the rest of it are delivered as two lines. Splitting at
+/// [`MAX_LINE`] or on a flush may cut a multi-byte UTF-8 character, which then shows up as
+/// U+FFFD. Returns when the stream ends or fails.
 pub async fn read_lines<F>(
     mut output: Pin<Box<dyn Stream<Item = Result<LogOutput, bollard::errors::Error>> + Send>>,
     mut on_line: F,
@@ -163,12 +185,14 @@ pub async fn read_lines<F>(
     F: FnMut(&str),
 {
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    // TTY output ends lines with CRLF: the trailing CR is removed, inner ones are kept.
     let emit = |bytes: &[u8], on_line: &mut F| {
         let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
         let s = String::from_utf8_lossy(bytes);
         on_line(&s);
     };
     loop {
+        // Only wait with a deadline while a partial line is pending.
         let next = if buf.is_empty() {
             output.next().await
         } else {

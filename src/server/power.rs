@@ -1,5 +1,10 @@
 //! Power management of a server: start, stop, restart, kill, console attach,
 //! resource usage collection and crash detection.
+//!
+//! The process state is driven from two sides: power actions (serialised by `power_lock`)
+//! mostly move it to `Starting` or `Stopping`, while the attach task moves it to `Running`
+//! (startup line detected) and back to `Offline` when the output stream ends.
+//! `stop_requested` tells the attach task whether an exit was asked for or is a crash.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -23,6 +28,7 @@ use crate::environment::stats::{self, CgroupReader, Sample};
 use crate::environment::{ProcessState, container, docker};
 use crate::events::Event;
 
+/// Power action requested through the API or a websocket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PowerAction {
@@ -43,6 +49,7 @@ impl PowerAction {
     }
 }
 
+/// Why a power action was refused or failed.
 #[derive(Debug, thiserror::Error)]
 pub enum PowerError {
     #[error("another power action is currently being processed for this server, please try again later")]
@@ -78,6 +85,8 @@ impl Server {
         if let Some(reason) = self.busy_reason() {
             return Err(PowerError::Busy(reason));
         }
+        // Kill does not take `power_lock`, so that it can interrupt a start or a stop that
+        // holds it.
         if action == PowerAction::Kill {
             return self.kill().await.map_err(PowerError::Other);
         }
@@ -97,6 +106,7 @@ impl Server {
                 if self.state() == ProcessState::Stopping {
                     self.wait_for_stop(wait.unwrap_or(START_WHILE_STOPPING_TIMEOUT), false).await?;
                 }
+                // Starting a server that is already starting or running is a no-op.
                 if self.state() != ProcessState::Offline || self.adopt_running_container().await? {
                     return Ok(());
                 }
@@ -119,6 +129,7 @@ impl Server {
         }
     }
 
+    /// Installs a fresh start token, replacing (without cancelling) the previous one.
     fn new_start_token(&self) -> CancellationToken {
         let token = CancellationToken::new();
         *self.start_cancel.lock().expect("start token lock poisoned") = token.clone();
@@ -145,7 +156,8 @@ impl Server {
     /// Prepares an exclusive operation (install, restore, transfer) whose busy
     /// flag is already set, so no new power action can begin: aborts the start
     /// in progress, waits for the current power action and stops the process.
-    /// `stopping` is called before a stop is requested.
+    /// `stopping` is called before a stop is requested. `timeout` bounds the graceful stop,
+    /// after which the process is killed.
     pub(super) async fn stop_for_exclusive(
         self: &Arc<Self>,
         timeout: Duration,
@@ -203,11 +215,14 @@ impl Server {
         if token.is_cancelled() {
             return Err(PowerError::Aborted);
         }
+        // From here on, an exit counts as a crash unless a stop is requested.
         self.stop_requested.store(false, Ordering::Release);
         self.set_state(ProcessState::Starting);
         let aborted = || anyhow!(PowerError::Aborted);
         let res = async {
             let cfg = self.config();
+            // The container is recreated on every start so that it always reflects the
+            // latest configuration (image, limits, mounts, environment).
             self.remove_container().await?;
             self.events.daemon_message("Pulling Docker container image, this could take a few minutes to complete...");
             let image = cfg.container.image.clone();
@@ -227,6 +242,7 @@ impl Server {
                 )
                 .await
                 .context("unable to create server container")?;
+            // Attached before the start so that no early output is lost.
             self.attach().await?;
             if token.is_cancelled() {
                 return Err(aborted());
@@ -242,6 +258,8 @@ impl Server {
         }
         .await;
         if let Err(e) = res {
+            // So that the end of the attach stream, if one was opened, is not taken for a
+            // crash.
             self.stop_requested.store(true, Ordering::Release);
             self.set_state(ProcessState::Offline);
             if token.is_cancelled() {
@@ -270,6 +288,8 @@ impl Server {
             .map(|d| d.with_timezone(&chrono::Utc))
             .unwrap_or_else(chrono::Utc::now);
         *self.started_at.lock().expect("started_at lock poisoned") = Some(started);
+        // Host PID of the container's main process; 0 when unknown, which disables the
+        // cgroup reader and falls back to the Docker stats API.
         let pid = info.as_ref().and_then(|i| i.state.as_ref()).and_then(|s| s.pid).unwrap_or(0).max(0) as u32;
         let me = self.clone();
         let handle = tokio::spawn(async move { me.stats_loop(pid).await });
@@ -280,6 +300,10 @@ impl Server {
 
     /// Attaches to the container: stdin is kept for commands and the output
     /// stream is processed until the process exits.
+    ///
+    /// A previous attach task is aborted, so its exit handling never runs. Code running inside
+    /// the attach task must therefore first detach its own handle (as `on_process_exit` does)
+    /// or call this from another task (as `handle_crash` does).
     pub(super) async fn attach(self: &Arc<Self>) -> anyhow::Result<()> {
         let opts =
             AttachContainerOptions { stream: true, stdin: true, stdout: true, stderr: true, ..Default::default() };
@@ -321,6 +345,9 @@ impl Server {
     }
 
     /// Re-attaches to an already running container (daemon restart).
+    ///
+    /// The state goes straight to `Running`: the startup line may have been printed while the
+    /// daemon was not watching, so it cannot be waited for.
     pub(super) async fn reattach(self: &Arc<Self>) -> anyhow::Result<()> {
         self.attach().await?;
         self.stop_requested.store(false, Ordering::Release);
@@ -339,9 +366,13 @@ impl Server {
     }
 
     /// Called when the attach stream ends.
+    ///
+    /// Runs in the attach task without taking `power_lock`: a requested stop is told apart
+    /// from a crash only through `stop_requested` and the state before the exit.
     async fn on_process_exit(self: &Arc<Self>) {
         *self.stdin.lock().await = None;
         self.tasks.lock().expect("tasks lock poisoned").abort_stats();
+        // The server is being deleted and its process was killed on purpose.
         if self.ctx.is_cancelled() {
             self.set_state(ProcessState::Offline);
             return;
@@ -369,12 +400,18 @@ impl Server {
         self.set_state(ProcessState::Offline);
         tracing::info!(server = %self.uuid, exit_code, oom_killed = oom, requested, "server process exited");
 
+        // `Stopping`: a stop was in progress. `Offline`: a failed or aborted start already
+        // handled the exit.
         if requested || previous == ProcessState::Stopping || previous == ProcessState::Offline {
             return;
         }
         self.handle_crash(exit_code, oom).await;
     }
 
+    /// Restarts the server after an unexpected exit, unless crash detection is disabled (for
+    /// the node or for this server), the exit was clean and clean exits are not treated as
+    /// crashes, or the previous automatic restart happened less than
+    /// `crash_detection.timeout` seconds ago.
     async fn handle_crash(self: &Arc<Self>, exit_code: i64, oom: bool) {
         let c = config::get();
         if !c.system.crash_detection.enabled || !self.config().crash_detection_enabled {
@@ -404,6 +441,8 @@ impl Server {
             *last = Some(Instant::now());
         }
         tracing::warn!(server = %self.uuid, exit_code, oom, "server crashed, restarting");
+        // Spawned: this runs in the attach task, which the start aborts when it attaches to
+        // the new container.
         let me = self.clone();
         tokio::spawn(async move {
             if let Err(e) = me.clone().power_action_boxed(PowerAction::Start, Some(Duration::from_secs(30))).await {
@@ -413,6 +452,9 @@ impl Server {
     }
 
     /// Asks the process to stop using the method configured by the egg.
+    ///
+    /// Returns once the request is sent: use [`Server::wait_for_stop`] to wait for the exit.
+    /// Falls back to `docker stop` when stdin is unavailable or the signal cannot be sent.
     pub async fn stop(self: &Arc<Self>) -> anyhow::Result<()> {
         if self.state() == ProcessState::Offline {
             return Ok(());
@@ -447,10 +489,16 @@ impl Server {
         }
         // `docker stop`: sends the stop signal and waits indefinitely, the
         // caller decides when to escalate to a kill.
+        // Apart from a 404, the state is tracked through the attach stream rather than this
+        // call. Docker only answers once the container has stopped, so a stop lasting longer
+        // than the client timeout (see `docker::connect`) ends here with a timeout error and a
+        // warning.
         let uuid = self.uuid.clone();
         let me = self.clone();
         tokio::spawn(async move {
             let opts = StopContainerOptions { t: Some(-1), signal: None };
+            // 404: the container is gone. bollard already reports a 304 (container already
+            // stopped) as success, so the 304 test below is only defensive.
             if let Err(e) = docker::client().stop_container(&uuid, Some(opts)).await {
                 if docker::is_not_found(&e) {
                     me.set_state(ProcessState::Offline);
@@ -463,7 +511,8 @@ impl Server {
     }
 
     /// Waits for the process to stop. When `terminate` is set the process is
-    /// killed once the timeout elapses.
+    /// killed once the timeout elapses; the function then waits up to 30 more seconds for
+    /// the exit and returns `Ok` even if the state did not reach `Offline` by then.
     pub async fn wait_for_stop(self: &Arc<Self>, timeout: Duration, terminate: bool) -> anyhow::Result<()> {
         let mut rx = self.state.subscribe();
         if *rx.borrow() == ProcessState::Offline {
@@ -489,7 +538,8 @@ impl Server {
         self.kill_process().await
     }
 
-    /// Kills the process (SIGKILL).
+    /// Kills the process (SIGKILL). `stop_requested` is set first so that the exit is not
+    /// handled as a crash. A missing or stopped container counts as success.
     async fn kill_process(self: &Arc<Self>) -> anyhow::Result<()> {
         self.stop_requested.store(true, Ordering::Release);
         match docker::client().kill_container(&self.uuid, Some(KillContainerOptions { signal: "SIGKILL".into() })).await
@@ -508,7 +558,8 @@ impl Server {
         }
     }
 
-    /// Writes a command to the process stdin.
+    /// Writes a command to the process stdin. Fails when no container is attached. The stdin
+    /// lock is held for the whole write so that concurrent commands never interleave.
     pub async fn send_command(&self, command: &str) -> anyhow::Result<()> {
         let mut guard = self.stdin.lock().await;
         let stdin = guard.as_mut().ok_or_else(|| anyhow!("the server is not running"))?;
@@ -520,7 +571,8 @@ impl Server {
         Ok(())
     }
 
-    /// Removes the server container if it exists.
+    /// Removes the server container if it exists. `force` kills it first if it runs and `v`
+    /// removes its anonymous volumes.
     pub async fn remove_container(&self) -> anyhow::Result<()> {
         let opts = RemoveContainerOptions { force: true, v: true, link: false };
         match docker::client().remove_container(&self.uuid, Some(opts)).await {
@@ -531,6 +583,10 @@ impl Server {
     }
 
     /// Applies the current limits to a running container without restarting it.
+    ///
+    /// Docker keeps the current value of every field left unset, so a limit changed to
+    /// unlimited (0) is only lifted when the container is recreated on the next start. The
+    /// OOM killer setting is not updated live either.
     pub(super) async fn update_container_limits(&self) -> anyhow::Result<()> {
         let cfg = self.config();
         let c = config::get();
@@ -552,7 +608,9 @@ impl Server {
         Ok(())
     }
 
-    /// Collects resource usage while the process runs.
+    /// Collects resource usage while the process runs, about once per second on both paths.
+    /// Ends when the cgroup disappears or the stats stream closes, i.e. when the container
+    /// stops; the task is also aborted by `on_process_exit`.
     async fn stats_loop(self: Arc<Self>, pid: u32) {
         let native = if config::get().docker.native_stats { CgroupReader::discover(pid) } else { None };
         let mut tick: u64 = 0;
@@ -577,8 +635,11 @@ impl Server {
         }
     }
 
+    /// Stores a sample and broadcasts the stats event. `tick` counts the samples of the
+    /// current stats loop.
     fn apply_sample(self: &Arc<Self>, s: Sample, tick: u64) {
         let state = self.state();
+        // A late sample must not overwrite the figures `set_state` cleared when going offline.
         if state == ProcessState::Offline {
             return;
         }
@@ -591,7 +652,9 @@ impl Server {
             r.cpu_absolute = s.cpu_absolute;
             r.network = s.network;
         }
-        // Refresh disk usage in the background (the filesystem caches it).
+        // Refresh disk usage in the background (the filesystem caches it). Asked every 30
+        // samples (about 30 s); the directory walk itself only runs once the cached value is
+        // older than `system.disk_check_interval`.
         if tick.is_multiple_of(30) {
             let me = self.clone();
             tokio::spawn(async move {
@@ -607,6 +670,9 @@ impl Server {
 }
 
 /// Converts the stop value of an egg into a signal name understood by Docker.
+///
+/// Eggs use either signal names, with or without the `SIG` prefix, or the terminal notation
+/// of the key sending the signal (`^C` for SIGINT, `^\` for SIGQUIT). Empty means SIGINT.
 fn normalize_signal(v: &str) -> String {
     let v = v.trim();
     match v {

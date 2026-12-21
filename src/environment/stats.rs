@@ -14,6 +14,8 @@ use serde::Serialize;
 
 use super::ProcessState;
 
+/// Cumulative network counters of a container, in bytes since its network namespace was
+/// created (they restart from zero with each new container).
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
 pub struct NetworkStats {
     pub rx_bytes: u64,
@@ -21,9 +23,14 @@ pub struct NetworkStats {
 }
 
 /// Resource usage of a server, as exposed through the API and websocket.
+///
+/// Field names are part of the Wings protocol and must not be renamed.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ResourceUsage {
+    /// Memory in use, page cache (`inactive_file`) excluded, like `docker stats`.
     pub memory_bytes: u64,
+    /// Memory limit in bytes. When none is reported, the configured limit is used instead
+    /// (0 for servers with unlimited memory).
     pub memory_limit_bytes: u64,
     /// CPU usage in percent of a single core (200 = two full cores).
     pub cpu_absolute: f64,
@@ -31,10 +38,13 @@ pub struct ResourceUsage {
     /// Uptime of the process in milliseconds.
     pub uptime: i64,
     pub state: ProcessState,
+    /// Disk usage of the server data directory in bytes, from the periodically refreshed cache.
     pub disk_bytes: i64,
 }
 
-/// A single usage sample.
+/// A single usage sample, with the same units as [`ResourceUsage`]. From cgroups, a
+/// `memory_limit_bytes` of 0 means no limit (`max`) or an unreadable file; the Docker API
+/// reports the host memory size instead.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Sample {
     pub memory_bytes: u64,
@@ -44,9 +54,15 @@ pub struct Sample {
 }
 
 /// Reads usage straight from the cgroup v2 hierarchy.
+///
+/// CPU usage is a rate, so it is computed from the difference with the previous sample: the
+/// first sample always reports 0.
 pub struct CgroupReader {
+    /// Cgroup directory of the container under `/sys/fs/cgroup`.
     dir: PathBuf,
+    /// Host PID of the container's main process, used to read its network namespace counters.
     pid: u32,
+    /// `usage_usec` of `cpu.stat` at the previous sample.
     last_cpu_usec: Option<u64>,
     last_at: Instant,
 }
@@ -59,6 +75,9 @@ impl CgroupReader {
             return None;
         }
         let raw = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        // The `0::` line only exists on the unified hierarchy. Its path is relative to the
+        // cgroup namespace of the daemon: when the daemon runs in its own namespace the path
+        // may not resolve, the checks below fail and the caller uses the Docker stats API.
         let rel = raw.lines().find_map(|l| l.strip_prefix("0::"))?;
         let dir = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
         if !dir.join("memory.current").exists() || !dir.join("cpu.stat").exists() {
@@ -67,6 +86,7 @@ impl CgroupReader {
         Some(Self { dir, pid, last_cpu_usec: None, last_at: Instant::now() })
     }
 
+    /// Reads a single-value cgroup file. `max` (no limit) is returned as 0.
     fn read_u64(&self, file: &str) -> Option<u64> {
         let s = std::fs::read_to_string(self.dir.join(file)).ok()?;
         let s = s.trim();
@@ -76,6 +96,7 @@ impl CgroupReader {
         s.parse().ok()
     }
 
+    /// Reads the value of `key` in a flat keyed cgroup file (`key value` per line).
     fn read_keyed(&self, file: &str, key: &str) -> Option<u64> {
         let s = std::fs::read_to_string(self.dir.join(file)).ok()?;
         s.lines().find_map(|l| {
@@ -92,6 +113,7 @@ impl CgroupReader {
         let limit = self.read_u64("memory.max").unwrap_or(0);
         let usage_usec = self.read_keyed("cpu.stat", "usage_usec")?;
 
+        // CPU time used (µs) over wall time elapsed (µs), as a percentage of one core.
         let now = Instant::now();
         let cpu = match self.last_cpu_usec {
             Some(prev) => {
@@ -113,12 +135,14 @@ impl CgroupReader {
 }
 
 /// Sums the traffic of every non loopback interface in the network namespace
-/// of `pid`.
+/// of `pid`. With host networking this is the traffic of the whole host.
 fn read_proc_net_dev(pid: u32) -> Option<NetworkStats> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/net/dev")).ok()?;
     Some(parse_net_dev(&raw))
 }
 
+/// Parses the content of `/proc/<pid>/net/dev`: two header lines, then one line per
+/// interface where column 0 is received bytes and column 8 transmitted bytes.
 fn parse_net_dev(raw: &str) -> NetworkStats {
     let mut out = NetworkStats::default();
     for line in raw.lines().skip(2) {
@@ -139,6 +163,7 @@ fn parse_net_dev(raw: &str) -> NetworkStats {
 pub fn from_docker(s: &ContainerStatsResponse) -> Sample {
     let mut out = Sample::default();
     if let Some(m) = &s.memory_stats {
+        // Page cache is excluded: `total_inactive_file` on cgroup v1, `inactive_file` on v2.
         let usage = m.usage.unwrap_or(0);
         let inactive = m
             .stats
@@ -148,6 +173,8 @@ pub fn from_docker(s: &ContainerStatsResponse) -> Sample {
         out.memory_bytes = usage.saturating_sub(inactive);
         out.memory_limit_bytes = m.limit.unwrap_or(0);
     }
+    // Same formula as `docker stats`: the container's share of the host CPU time over the
+    // interval, scaled by the number of online CPUs to get a percentage of one core.
     if let (Some(cpu), Some(pre)) = (&s.cpu_stats, &s.precpu_stats) {
         let total = cpu.cpu_usage.as_ref().and_then(|u| u.total_usage).unwrap_or(0);
         let pre_total = pre.cpu_usage.as_ref().and_then(|u| u.total_usage).unwrap_or(0);

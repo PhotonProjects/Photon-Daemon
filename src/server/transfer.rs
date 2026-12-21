@@ -4,6 +4,10 @@
 //! node (`POST /api/transfers`) containing the server archive (`archive`) and
 //! its SHA-256 checksum (`checksum`). Nothing is buffered on disk on either
 //! side: the archive is produced and extracted on the fly.
+//!
+//! The checksum comes after the archive because it is only known once the whole archive has
+//! been streamed. The source node only reports failures to the Panel; success is reported by
+//! the destination once it has received and verified the archive.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -37,6 +41,7 @@ impl Transfer {
     }
 }
 
+/// Transfers in progress on this node, keyed by server UUID (at most one per server).
 #[derive(Default)]
 pub struct Transfers {
     map: Mutex<HashMap<String, Arc<Transfer>>>,
@@ -63,16 +68,21 @@ impl Transfers {
     }
 }
 
+/// Publishes a `transfer status` websocket event (`processing`, `completed`, `failed`...).
 pub fn status(s: &Server, status: &str) {
     s.events().publish(Event::TransferStatus(status.into()));
 }
 
+/// Publishes a timestamped `transfer logs` line, formatted for the Panel console.
 pub fn log(s: &Server, msg: &str) {
     let line = format!("\x1b[1;33m[Transfer System]\x1b[0m [{}] {msg}", chrono::Local::now().format("%H:%M:%S"));
     s.events().publish(Event::TransferLogs(line.into()));
 }
 
 /// Streams the server data to the destination node. Runs on the source node.
+///
+/// `url` and `token` (the `Authorization` header value) are provided by the Panel. The
+/// caller must have set the `transferring` flag.
 pub async fn push(server: Arc<Server>, transfer: Arc<Transfer>, url: String, token: String) -> Result<()> {
     status(&server, "processing");
     log(&server, "Preparing to stream server data to the destination node...");
@@ -80,9 +90,14 @@ pub async fn push(server: Arc<Server>, transfer: Arc<Transfer>, url: String, tok
         .stop_for_exclusive(Duration::from_secs(900), || log(&server, "Stopping the server before transferring it..."))
         .await?;
 
+    // The multipart body is written by hand by a blocking producer (archiving is blocking
+    // I/O) and handed to the HTTP client through a bounded channel, which provides back
+    // pressure: the archive is never produced faster than it is uploaded.
     let boundary = format!("photon-transfer-{}", uuid::Uuid::new_v4().simple());
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    // `download_limit` is in MiB/s (0 = unlimited); the archive writer expects bytes/s.
     let limit = config::get().system.transfers.download_limit * 1024 * 1024;
+    // Compression is never disabled for transfers, even when backups use `none`.
     let level = config::get().system.backups.gzip_level().max(1);
     let fs_server = server.clone();
     let b = boundary.clone();
@@ -104,6 +119,8 @@ pub async fn push(server: Arc<Server>, transfer: Arc<Transfer>, url: String, tok
             w.flush()?;
             Ok((checksum, size))
         })();
+        // Fails the HTTP body so that the destination sees a broken upload rather than a
+        // truncated but well-formed one.
         if let Err(e) = &res {
             w.fail(std::io::Error::other(e.to_string()));
         }
@@ -120,13 +137,19 @@ pub async fn push(server: Arc<Server>, transfer: Arc<Transfer>, url: String, tok
         .body(reqwest::Body::wrap_stream(body_stream))
         .send();
 
+    // The response normally arrives once the destination has consumed the whole body.
     let response = tokio::select! {
         r = request => r.context("unable to send the archive to the destination node")?,
         _ = transfer.cancel.cancelled() => {
+            // `abort` cannot stop a blocking task that already runs: the producer actually
+            // stops because dropping the request drops the channel receiver, which makes its
+            // next write fail.
             producer.abort();
             bail!("transfer cancelled");
         }
     };
+    // Checked before the HTTP status: if the producer failed (or the destination dropped the
+    // body early), its error is the one reported.
     let produced = producer.await.context("archive task panicked")?;
     let (checksum, size) = produced?;
     if !response.status().is_success() {
@@ -148,6 +171,9 @@ pub async fn push(server: Arc<Server>, transfer: Arc<Transfer>, url: String, tok
 }
 
 /// Runs an outgoing transfer, reporting failures to the Panel.
+///
+/// The server stays registered on this node after a successful transfer: the Panel deletes
+/// it once the destination has reported success.
 pub async fn run_outgoing(manager: Arc<super::Manager>, server: Arc<Server>, url: String, token: String) {
     let uuid = server.uuid().to_string();
     let transfer = match manager.transfers.register(&uuid, false) {

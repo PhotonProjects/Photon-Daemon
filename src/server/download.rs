@@ -1,6 +1,10 @@
 //! Remote file downloads ("pull" feature of the file manager), with SSRF
 //! protection: private, loopback and link-local addresses are refused unless
 //! explicitly allowed.
+//!
+//! Destinations are checked twice: literal IP addresses by [`check_url_host`] (on the first
+//! request and on every redirect), host names by [`SafeResolver`] when they are resolved, so
+//! a DNS answer cannot change between the check and the connection.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -23,11 +27,14 @@ use crate::filesystem::FileStat;
 /// Maximum concurrent downloads per server.
 const MAX_PER_SERVER: usize = 3;
 
+/// A remote download in progress. It stays registered for as long as its future lives.
 pub struct Download {
     pub id: String,
     pub server: String,
     pub url: String,
+    /// Bytes received so far.
     progress: AtomicU64,
+    /// Announced size (`Content-Length`) in bytes, 0 when unknown.
     total: AtomicU64,
     cancel: CancellationToken,
 }
@@ -60,6 +67,7 @@ impl Download {
     }
 }
 
+/// Downloads in progress on the node, keyed by download identifier.
 #[derive(Default)]
 pub struct Downloads {
     map: Mutex<HashMap<String, Arc<Download>>>,
@@ -68,8 +76,11 @@ pub struct Downloads {
 /// Parameters of a remote download.
 pub struct DownloadRequest {
     pub url: String,
+    /// Destination directory, relative to the server root (empty means the root).
     pub directory: String,
+    /// Explicit file name; wins over the response header and the URL.
     pub file_name: Option<String>,
+    /// Takes the name from `Content-Disposition` when no explicit name is given.
     pub use_header: bool,
 }
 
@@ -111,6 +122,9 @@ impl Downloads {
 
     /// Validates the request and registers the download. The returned future
     /// performs the transfer.
+    ///
+    /// The checks done here are synchronous so that the API can reject a request before
+    /// answering; resolved addresses are only checked once the future runs.
     pub fn start(
         self: &Arc<Self>,
         server: Arc<Server>,
@@ -133,6 +147,7 @@ impl Downloads {
     }
 }
 
+/// Removes a download from the registry when dropped.
 struct Registration {
     downloads: Arc<Downloads>,
     id: String,
@@ -152,6 +167,8 @@ fn check_url_host(url: &reqwest::Url) -> Result<()> {
     match host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
         Ok(ip) if !destination_allowed(None, ip, allow) => bail!("downloading from {ip} is not allowed"),
         Ok(_) => Ok(()),
+        // A host name can only be refused this early when no host rule matches it and no
+        // IP rule exists, since an IP rule may match one of its resolved addresses.
         Err(_) if !allow.is_empty() && !host_in_allowlist(host, allow) && !allow.iter().any(|a| is_ip_rule(a)) => {
             bail!("downloading from {host} is not allowed by the remote download allowlist")
         }
@@ -159,11 +176,14 @@ fn check_url_host(url: &reqwest::Url) -> Result<()> {
     }
 }
 
+/// Returns true for allowlist entries that are an IP address or a CIDR range.
 fn is_ip_rule(rule: &str) -> bool {
     let rule = rule.trim();
     rule.parse::<ipnet::IpNet>().is_ok() || rule.parse::<IpAddr>().is_ok()
 }
 
+/// Returns true when `host` matches a host rule, subdomains included (case-insensitive; a
+/// leading `*.` in a rule is optional).
 fn host_in_allowlist(host: &str, allow: &[String]) -> bool {
     let host = host.to_ascii_lowercase();
     allow.iter().filter(|a| !is_ip_rule(a)).any(|a| {
@@ -172,6 +192,7 @@ fn host_in_allowlist(host: &str, allow: &[String]) -> bool {
     })
 }
 
+/// Returns true when `ip` matches one of the IP/CIDR rules of the allowlist.
 fn in_cidr_list(ip: IpAddr, allow: &[String]) -> bool {
     allow.iter().any(|a| {
         let a = a.trim();
@@ -204,6 +225,9 @@ pub fn destination_allowed(host: Option<&str>, ip: IpAddr, allow: &[String]) -> 
 }
 
 /// Returns true for globally routable unicast addresses.
+///
+/// IPv4-mapped IPv6 addresses are judged by their IPv4 address. Other IPv6 ranges embedding
+/// an IPv4 address (NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) are not unpacked.
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -239,6 +263,9 @@ pub fn is_public(ip: IpAddr) -> bool {
 
 /// DNS resolver refusing to connect to non public addresses (covers
 /// redirects and DNS rebinding since every connection goes through it).
+///
+/// Forbidden addresses are filtered out of the answer; the lookup only fails when none is
+/// left. IP literals never reach the resolver, hence [`check_url_host`].
 struct SafeResolver;
 
 impl reqwest::dns::Resolve for SafeResolver {
@@ -257,6 +284,11 @@ impl reqwest::dns::Resolve for SafeResolver {
     }
 }
 
+/// HTTP client of remote downloads: safe resolver, redirects re-checked, no overall timeout
+/// (files may be large) but a 60 s read timeout against stalled connections.
+///
+/// Proxies from the environment (`HTTP_PROXY`, `HTTPS_PROXY`...) are not disabled: through a
+/// proxy, the resolver only sees the proxy host and the target is resolved by the proxy.
 fn download_client() -> Result<reqwest::Client> {
     crate::utils::init_crypto();
     let policy = reqwest::redirect::Policy::custom(|attempt| {
@@ -280,7 +312,9 @@ fn download_client() -> Result<reqwest::Client> {
     Ok(b.build()?)
 }
 
-/// Extracts a file name from a `Content-Disposition` header.
+/// Extracts a file name from a `Content-Disposition` header. The RFC 5987 form
+/// (`filename*=charset''value`) wins over `filename=`; its charset is ignored and the value is
+/// decoded as UTF-8.
 fn filename_from_header(v: &str) -> Option<String> {
     for part in v.split(';') {
         let part = part.trim();
@@ -298,6 +332,8 @@ fn filename_from_header(v: &str) -> Option<String> {
     None
 }
 
+/// Keeps only the last path component of `name`, so that it cannot leave the target
+/// directory. Truncated to 255 characters, which non-ASCII names may still exceed in bytes.
 fn sanitize_file_name(name: &str) -> Option<String> {
     let name = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
     if name.is_empty() || name == "." || name == ".." || name.contains('\0') {
@@ -307,6 +343,9 @@ fn sanitize_file_name(name: &str) -> Option<String> {
 }
 
 /// Counts bytes read and aborts when the download is cancelled.
+///
+/// Cancellation is only noticed on the next read: on a stalled connection it takes effect
+/// when data arrives or the read timeout of the client fires.
 struct Progress<R> {
     inner: R,
     dl: Arc<Download>,
@@ -329,6 +368,11 @@ impl<R: AsyncRead + Unpin> AsyncRead for Progress<R> {
     }
 }
 
+/// Performs the download into `<directory>/<name>`.
+///
+/// The name comes from the request, then from `Content-Disposition` when allowed, then from
+/// the last URL segment, and defaults to `download`. When the size is announced, the quota is
+/// checked before writing; the write enforces it in any case.
 async fn run(server: &Arc<Server>, dl: &Arc<Download>, url: reqwest::Url, req: DownloadRequest) -> Result<FileStat> {
     let client = download_client()?;
     let res = client.get(url.clone()).send().await.context("unable to download the file")?;
