@@ -143,8 +143,7 @@ pub fn record(a: Activity) {
     // Only the 16 most recent entries are candidates for aggregation, which
     // bounds the work done under the lock.
     if a.event.starts_with("server:sftp.")
-        && let Some(last) =
-            pending.entries.iter_mut().rev().take(16).find(|e| !e.sending && can_merge(&e.activity, &a))
+        && let Some(last) = pending.entries.iter_mut().rev().take(16).find(|e| !e.sending && can_merge(&e.activity, &a))
     {
         merge_files(&mut last.activity, &a);
         store.dirty.store(true, Ordering::Relaxed);

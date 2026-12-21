@@ -582,8 +582,14 @@ mod tests {
 
     #[test]
     fn permissions() {
-        let a =
-            Auth { user: "u".into(), permissions: vec!["*".into()], exp: None, jti: None, iat: None, expiring_sent: false };
+        let a = Auth {
+            user: "u".into(),
+            permissions: vec!["*".into()],
+            exp: None,
+            jti: None,
+            iat: None,
+            expiring_sent: false,
+        };
         assert!(a.can(PERM_CONSOLE));
         assert!(!a.can(PERM_ERRORS));
         let a = Auth {
