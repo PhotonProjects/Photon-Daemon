@@ -1,0 +1,451 @@
+//! Console websocket (`/api/servers/{server}/ws`).
+//!
+//! Protocol: JSON messages `{"event": "...", "args": ["..."]}`. The client
+//! authenticates by sending `auth` with a JWT signed by the Panel, then
+//! receives server events according to its permissions.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{HeaderMap, header};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use tokio::sync::broadcast::error::RecvError;
+
+use super::{ApiError, AppState, client_ip, origin_allowed};
+use crate::activity::{self, Activity};
+use crate::config;
+use crate::environment::docker;
+use crate::events::{self, Event, EventScope};
+use crate::jwt;
+use crate::server::{PowerAction, PowerError, Server};
+
+/// Maximum simultaneous websocket connections per server.
+const MAX_CONNECTIONS_PER_SERVER: usize = 30;
+/// Time allowed to send the `auth` message after connecting.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const GENERIC_ERROR: &str = "An unexpected error was encountered while handling this request.";
+
+const PERM_CONNECT: &str = "websocket.connect";
+const PERM_CONSOLE: &str = "control.console";
+const PERM_START: &str = "control.start";
+const PERM_STOP: &str = "control.stop";
+const PERM_RESTART: &str = "control.restart";
+const PERM_ERRORS: &str = "admin.websocket.errors";
+const PERM_INSTALL: &str = "admin.websocket.install";
+const PERM_TRANSFER: &str = "admin.websocket.transfer";
+const PERM_BACKUPS: &str = "backup.read";
+
+fn connections() -> &'static Mutex<HashMap<String, usize>> {
+    static C: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Decrements the connection counter of a server when dropped.
+struct ConnectionGuard(String);
+
+impl ConnectionGuard {
+    fn acquire(server: &str) -> Option<Self> {
+        let mut c = connections().lock().expect("ws connections lock poisoned");
+        let n = c.entry(server.to_string()).or_insert(0);
+        if *n >= MAX_CONNECTIONS_PER_SERVER {
+            return None;
+        }
+        *n += 1;
+        Some(Self(server.to_string()))
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let mut c = connections().lock().expect("ws connections lock poisoned");
+        if let Some(n) = c.get_mut(&self.0) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                c.remove(&self.0);
+            }
+        }
+    }
+}
+
+pub async fn handler(
+    State(state): State<AppState>,
+    Path(params): Path<HashMap<String, String>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let uuid = params.get("server").cloned().unwrap_or_default();
+    let Some(server) = state.manager.get(&uuid) else {
+        return ApiError::not_found("The requested resource does not exist on this instance.").into_response();
+    };
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok())
+        && !origin_allowed(origin)
+    {
+        tracing::debug!(server = %uuid, origin, "refusing websocket connection from unknown origin");
+        return ApiError::forbidden("Origin not allowed.").into_response();
+    }
+    let Some(guard) = ConnectionGuard::acquire(&uuid) else {
+        return ApiError::new(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "Too many websocket connections for this server.",
+        )
+        .into_response();
+    };
+    let ip = client_ip(&headers, Some(peer));
+    ws.max_message_size(64 * 1024).on_upgrade(move |socket| async move {
+        let _guard = guard;
+        Session::new(server, ip).run(socket).await;
+    })
+}
+
+#[derive(Deserialize)]
+struct Incoming {
+    event: String,
+    #[serde(default)]
+    args: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct WebsocketClaims {
+    #[serde(default)]
+    user_uuid: String,
+    #[serde(default)]
+    server_uuid: String,
+    #[serde(default)]
+    permissions: Vec<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+struct Auth {
+    user: String,
+    permissions: Vec<String>,
+    exp: Option<i64>,
+    jti: Option<String>,
+    expiring_sent: bool,
+}
+
+impl Auth {
+    fn can(&self, p: &str) -> bool {
+        self.permissions.iter().any(|k| k == p || (k == "*" && !p.starts_with("admin")))
+    }
+}
+
+/// Token bucket limiting inbound messages.
+struct Limiter {
+    tokens: f64,
+    last: Instant,
+}
+
+impl Limiter {
+    const RATE: f64 = 10.0;
+    const BURST: f64 = 30.0;
+
+    fn allow(&mut self) -> bool {
+        let now = Instant::now();
+        self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * Self::RATE).min(Self::BURST);
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct Session {
+    server: Arc<Server>,
+    ip: String,
+    auth: Option<Auth>,
+    ever_authenticated: bool,
+    limiter: Limiter,
+    throttle_warned: bool,
+}
+
+/// Result of handling a message: keep the connection or close it.
+enum Flow {
+    Continue,
+    Close,
+}
+
+impl Session {
+    fn new(server: Arc<Server>, ip: String) -> Self {
+        Self {
+            server,
+            ip,
+            auth: None,
+            ever_authenticated: false,
+            limiter: Limiter { tokens: Limiter::BURST, last: Instant::now() },
+            throttle_warned: false,
+        }
+    }
+
+    async fn run(mut self, mut socket: WebSocket) {
+        let mut events_rx = self.server.events().subscribe();
+        let mut revocations = events::subscribe_revocations();
+        let mut tick = tokio::time::interval(Duration::from_secs(10));
+        let auth_deadline = tokio::time::sleep(AUTH_TIMEOUT);
+        tokio::pin!(auth_deadline);
+        let ctx = self.server.context().clone();
+
+        loop {
+            tokio::select! {
+                msg = socket.recv() => {
+                    let flow = match msg {
+                        Some(Ok(Message::Text(text))) => self.on_message(&mut socket, text.as_str()).await,
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => Flow::Close,
+                        Some(Ok(_)) => Flow::Continue,
+                    };
+                    if matches!(flow, Flow::Close) { break; }
+                }
+                ev = events_rx.recv() => match ev {
+                    Ok(e) => {
+                        if self.authorized(&e) && send(&mut socket, e.to_ws_message()).await.is_err() {
+                            break;
+                        }
+                        if matches!(e, Event::Deleted) { break; }
+                    }
+                    Err(RecvError::Lagged(n)) => tracing::debug!(server = %self.server.uuid(), skipped = n, "websocket client lagging behind, skipped events"),
+                    Err(RecvError::Closed) => break,
+                },
+                rv = revocations.recv() => {
+                    if let Ok(r) = rv {
+                        let revoked = self.auth.as_ref().map(|a| r.matches(&a.user, self.server.uuid())).unwrap_or(false);
+                        if revoked {
+                            let _ = send(&mut socket, msg("jwt error", &["permissions revoked"])).await;
+                            break;
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    if self.check_expiry(&mut socket).await.is_err() { break; }
+                }
+                _ = &mut auth_deadline, if !self.ever_authenticated => {
+                    let _ = send(&mut socket, msg("jwt error", &["authentication timeout"])).await;
+                    break;
+                }
+                _ = ctx.cancelled() => break,
+            }
+        }
+        let _ = socket.send(Message::Close(None)).await;
+    }
+
+    fn authorized(&self, e: &Event) -> bool {
+        let Some(a) = &self.auth else { return false };
+        match e.scope() {
+            EventScope::Everyone => true,
+            EventScope::Install => a.can(PERM_INSTALL),
+            EventScope::Transfer => a.can(PERM_TRANSFER),
+            EventScope::Backups => a.can(PERM_BACKUPS),
+        }
+    }
+
+    async fn check_expiry(&mut self, socket: &mut WebSocket) -> Result<(), axum::Error> {
+        let now = chrono::Utc::now().timestamp();
+        let Some(a) = self.auth.as_mut() else { return Ok(()) };
+        let Some(exp) = a.exp else { return Ok(()) };
+        if now >= exp {
+            self.auth = None;
+            return send(socket, msg("token expired", &[])).await;
+        }
+        if exp - now <= 60 && !a.expiring_sent {
+            a.expiring_sent = true;
+            return send(socket, msg("token expiring", &[])).await;
+        }
+        Ok(())
+    }
+
+    async fn error(&self, socket: &mut WebSocket, message: &str, user_visible: bool) {
+        let show = user_visible || self.auth.as_ref().map(|a| a.can(PERM_ERRORS)).unwrap_or(false);
+        let _ = send(socket, msg("daemon error", &[if show { message } else { GENERIC_ERROR }])).await;
+    }
+
+    async fn on_message(&mut self, socket: &mut WebSocket, text: &str) -> Flow {
+        let Ok(m) = serde_json::from_str::<Incoming>(text) else {
+            return Flow::Continue;
+        };
+        let arg = |i: usize| -> String {
+            match m.args.get(i) {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(v) => v.to_string(),
+                None => String::new(),
+            }
+        };
+        if m.event != "auth" && !self.limiter.allow() {
+            if !self.throttle_warned {
+                self.throttle_warned = true;
+                self.error(socket, "Too many messages sent to the websocket, slow down.", true).await;
+            }
+            return Flow::Continue;
+        }
+        self.throttle_warned = false;
+
+        if m.event == "auth" {
+            return self.authenticate(socket, &arg(0)).await;
+        }
+        let Some(auth) = self.auth.as_ref() else {
+            let _ = send(socket, msg("jwt error", &["authentication required"])).await;
+            return Flow::Continue;
+        };
+        let user = auth.user.clone();
+
+        match m.event.as_str() {
+            "send logs" => {
+                let count = config::get().system.websocket_log_count.max(1);
+                if let Ok(lines) = docker::container_logs(self.server.uuid(), count).await {
+                    for line in lines {
+                        if send(socket, Event::ConsoleOutput(line.into()).to_ws_message()).await.is_err() {
+                            return Flow::Close;
+                        }
+                    }
+                }
+            }
+            "send stats" => {
+                if let Ok(json) = serde_json::to_string(&self.server.resources()) {
+                    let _ = send(socket, Event::Stats(json.into()).to_ws_message()).await;
+                }
+            }
+            "send command" => {
+                if !auth.can(PERM_CONSOLE) {
+                    return Flow::Continue;
+                }
+                let command = arg(0);
+                if command.is_empty() || !self.server.state().is_active() {
+                    return Flow::Continue;
+                }
+                if let Err(e) = self.server.send_command(&command).await {
+                    self.error(socket, &e.to_string(), true).await;
+                    return Flow::Continue;
+                }
+                activity::record(
+                    Activity::new(self.server.uuid(), "server:console.command")
+                        .user(Some(user))
+                        .ip(self.ip.clone())
+                        .metadata(serde_json::json!({ "command": command })),
+                );
+            }
+            "set state" => {
+                let (action, perm) = match arg(0).as_str() {
+                    "start" => (PowerAction::Start, PERM_START),
+                    "stop" => (PowerAction::Stop, PERM_STOP),
+                    "restart" => (PowerAction::Restart, PERM_RESTART),
+                    "kill" => (PowerAction::Kill, PERM_STOP),
+                    _ => return Flow::Continue,
+                };
+                if !auth.can(perm) {
+                    return Flow::Continue;
+                }
+                activity::record(
+                    Activity::new(self.server.uuid(), format!("server:power.{}", action.as_str()))
+                        .user(Some(user))
+                        .ip(self.ip.clone()),
+                );
+                let res = match action {
+                    // Start/restart can take minutes (image pull...): run them in
+                    // the background and report failures through the console.
+                    PowerAction::Start | PowerAction::Restart => {
+                        if let Some(reason) = self.server.busy_reason() {
+                            Err(PowerError::Busy(reason))
+                        } else if self.server.is_suspended() {
+                            Err(PowerError::Suspended)
+                        } else {
+                            let s = self.server.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = s.handle_power_action(action, None).await {
+                                    s.events().daemon_message(e.to_string());
+                                }
+                            });
+                            Ok(())
+                        }
+                    }
+                    _ => self.server.handle_power_action(action, None).await,
+                };
+                if let Err(e) = res {
+                    let visible = !matches!(e, PowerError::Other(_));
+                    self.error(socket, &e.to_string(), visible).await;
+                }
+            }
+            _ => {}
+        }
+        Flow::Continue
+    }
+
+    async fn authenticate(&mut self, socket: &mut WebSocket, token: &str) -> Flow {
+        let secret = config::get().token.clone();
+        let decoded = jwt::decode::<WebsocketClaims>(token, secret.as_bytes());
+        let (reg, claims) = match decoded {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = send(socket, msg("jwt error", &[&e.to_string()])).await;
+                return if self.ever_authenticated { Flow::Continue } else { Flow::Close };
+            }
+        };
+        let auth = Auth {
+            user: claims.user_uuid,
+            permissions: claims.permissions,
+            exp: reg.exp,
+            jti: reg.jti,
+            expiring_sent: false,
+        };
+        let valid_scope = crate::router::download::has_scope(&claims.scope, "websocket");
+        let denied = auth.jti.as_deref().map(|j| self.server.is_jti_denied(j)).unwrap_or(false)
+            || events::token_denied(self.server.uuid(), &auth.user, reg.iat);
+        if claims.server_uuid != self.server.uuid() || !auth.can(PERM_CONNECT) || !valid_scope || denied {
+            let _ = send(socket, msg("jwt error", &["you do not have permission to connect to this server"])).await;
+            return Flow::Close;
+        }
+        let first = !self.ever_authenticated;
+        self.auth = Some(auth);
+        self.ever_authenticated = true;
+        if send(socket, msg("auth success", &[])).await.is_err() {
+            return Flow::Close;
+        }
+        if first {
+            let _ = send(socket, Event::Status(self.server.state()).to_ws_message()).await;
+        }
+        Flow::Continue
+    }
+}
+
+fn msg(event: &str, args: &[&str]) -> String {
+    serde_json::json!({ "event": event, "args": args }).to_string()
+}
+
+async fn send(socket: &mut WebSocket, text: String) -> Result<(), axum::Error> {
+    socket.send(Message::Text(text.into())).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permissions() {
+        let a = Auth { user: "u".into(), permissions: vec!["*".into()], exp: None, jti: None, expiring_sent: false };
+        assert!(a.can(PERM_CONSOLE));
+        assert!(!a.can(PERM_ERRORS));
+        let a = Auth {
+            user: "u".into(),
+            permissions: vec!["websocket.connect".into(), "admin.websocket.errors".into()],
+            exp: None,
+            jti: None,
+            expiring_sent: false,
+        };
+        assert!(a.can(PERM_ERRORS));
+        assert!(!a.can(PERM_START));
+    }
+
+    #[test]
+    fn limiter() {
+        let mut l = Limiter { tokens: 2.0, last: Instant::now() };
+        assert!(l.allow());
+        assert!(l.allow());
+        assert!(!l.allow());
+    }
+}

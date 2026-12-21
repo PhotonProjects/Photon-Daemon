@@ -1,0 +1,201 @@
+//! Token authenticated downloads/uploads used directly by browsers.
+
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use axum::body::Body;
+use axum::extract::{Multipart, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use futures_util::TryStreamExt;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use tokio::io::{AsyncRead, ReadBuf};
+
+use super::error::ApiResult;
+use super::files::join;
+use super::{ApiError, AppState};
+use crate::config;
+use crate::jwt;
+use crate::server::backup;
+
+/// Returns true when the (optional) `scope` claim contains `expected`.
+pub fn has_scope(scope: &Option<String>, expected: &str) -> bool {
+    scope.as_deref().is_none_or(|s| s.split(' ').any(|x| x == expected))
+}
+
+/// Decodes a token from the `token` query parameter.
+fn decode<T: DeserializeOwned>(q: &HashMap<String, String>) -> Result<(jwt::RegisteredClaims, T), ApiError> {
+    let token = q.get("token").map(String::as_str).unwrap_or("");
+    if token.is_empty() {
+        return Err(ApiError::forbidden("A download token must be provided."));
+    }
+    jwt::decode::<T>(token, config::get().token.as_bytes())
+        .map_err(|e| ApiError::forbidden(format!("The provided token is not valid: {e}.")))
+}
+
+#[derive(Deserialize)]
+struct BackupToken {
+    server_uuid: String,
+    backup_uuid: String,
+    #[serde(default)]
+    unique_id: String,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FileToken {
+    server_uuid: String,
+    file_path: String,
+    #[serde(default)]
+    unique_id: String,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UploadToken {
+    server_uuid: String,
+    #[serde(default)]
+    user_uuid: String,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+fn attachment(name: &str) -> HeaderValue {
+    let ascii: String =
+        name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' { c } else { '_' }).collect();
+    HeaderValue::from_str(&format!("attachment; filename=\"{ascii}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+
+pub async fn get_backup(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Response> {
+    let (reg, t): (_, BackupToken) = decode(&q)?;
+    if !has_scope(&t.scope, "backup-download") {
+        return Err(ApiError::forbidden("The provided token does not grant access to backups."));
+    }
+    jwt::consume_unique_id(&t.unique_id, reg.exp).map_err(|e| ApiError::forbidden(e.to_string()))?;
+    if state.manager.get(&t.server_uuid).is_none() {
+        return Err(ApiError::not_found("The requested resource does not exist on this instance."));
+    }
+    if !backup::valid_uuid(&t.backup_uuid) {
+        return Err(ApiError::bad_request("Invalid backup identifier."));
+    }
+    let path = backup::locate_local(&t.server_uuid, &t.backup_uuid)
+        .await
+        .ok_or_else(|| ApiError::not_found("The requested backup was not found on this node."))?;
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| ApiError::not_found("The requested backup was not found on this node."))?;
+    let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let mut res = Response::new(Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 128 * 1024)));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    h.insert(header::CONTENT_DISPOSITION, attachment(&format!("{}.tar.gz", t.backup_uuid)));
+    Ok(res)
+}
+
+pub async fn get_file(State(state): State<AppState>, Query(q): Query<HashMap<String, String>>) -> ApiResult<Response> {
+    let (reg, t): (_, FileToken) = decode(&q)?;
+    if !has_scope(&t.scope, "file-download") {
+        return Err(ApiError::forbidden("The provided token does not grant access to files."));
+    }
+    jwt::consume_unique_id(&t.unique_id, reg.exp).map_err(|e| ApiError::forbidden(e.to_string()))?;
+    let s = state
+        .manager
+        .get(&t.server_uuid)
+        .ok_or_else(|| ApiError::not_found("The requested resource does not exist on this instance."))?;
+    let (file, stat) = s.filesystem().open_read(&t.file_path).await?;
+    let mut res = Response::new(Body::from_stream(tokio_util::io::ReaderStream::with_capacity(file, 128 * 1024)));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(stat.size));
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    h.insert(header::CONTENT_DISPOSITION, attachment(&stat.name));
+    Ok(res)
+}
+
+/// Fails reads once more than `limit` bytes went through.
+struct Limited<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Limited<R> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let n = (buf.filled().len() - before) as u64;
+        if n > self.remaining {
+            return Poll::Ready(Err(std::io::Error::other("file exceeds the maximum upload size")));
+        }
+        self.remaining -= n;
+        res
+    }
+}
+
+pub async fn post_upload(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    mut multipart: Multipart,
+) -> ApiResult<Response> {
+    let (_, t): (_, UploadToken) = decode(&q)?;
+    if !has_scope(&t.scope, "file-upload") {
+        return Err(ApiError::forbidden("The provided token does not grant upload access."));
+    }
+    let s = state
+        .manager
+        .get(&t.server_uuid)
+        .ok_or_else(|| ApiError::not_found("The requested resource does not exist on this instance."))?;
+    if s.is_suspended() {
+        return Err(ApiError::bad_request("The server is suspended."));
+    }
+    let directory = q.get("directory").cloned().unwrap_or_else(|| "/".into());
+    let limit = config::get().api.upload_limit.max(1) * 1024 * 1024;
+    let mut count = 0;
+    while let Some(field) = multipart.next_field().await.map_err(|e| ApiError::bad_request(e.to_string()))? {
+        if field.name() != Some("files") {
+            continue;
+        }
+        let Some(name) = field.file_name().map(|n| n.to_string()).filter(|n| !n.trim().is_empty()) else { continue };
+        s.filesystem().has_space_available(true).await?;
+        let path = join(&directory, &name);
+        let stream = field.map_err(std::io::Error::other);
+        let reader = Limited { inner: tokio_util::io::StreamReader::new(stream), remaining: limit };
+        if let Err(e) = s.filesystem().write_file(&path, reader).await {
+            let _ = s.filesystem().delete(&path).await;
+            return Err(match e {
+                crate::filesystem::FsError::Io(io) if io.to_string().contains("maximum upload size") => {
+                    ApiError::bad_request(format!(
+                        "File {name} is larger than the maximum upload size of {} MiB.",
+                        limit / 1024 / 1024
+                    ))
+                }
+                other => other.into(),
+            });
+        }
+        count += 1;
+        tracing::debug!(server = %s.uuid(), user = %t.user_uuid, path = %path, "file uploaded");
+    }
+    if count == 0 {
+        return Err(ApiError::bad_request("No files were attached to the request."));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_scope;
+
+    #[test]
+    fn scopes() {
+        assert!(has_scope(&None, "file-download"));
+        assert!(has_scope(&Some("websocket file-download".into()), "file-download"));
+        assert!(!has_scope(&Some("websocket".into()), "file-download"));
+    }
+}
