@@ -137,7 +137,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"settings": srv["settings"], "process_configuration": srv["process_configuration"]})
             if method == "GET" and rest == "/install":
                 return self.send(200, STATE["install"].get(uuid) or default_install())
-            if method == "POST" and rest in ("/install", "/archive", "/transfer/success", "/transfer/failure"):
+            if method == "POST" and rest in ("/install", "/archive", "/transfer/success", "/transfer/failure", "/container/status"):
                 return self.send(204)
             return self.send(404, {"errors": [{"code": "NotFound", "detail": sub}]})
 

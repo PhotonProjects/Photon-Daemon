@@ -408,6 +408,16 @@ def t_power_websocket():
         ws.wait_event("status", lambda a: a == ["stopping"])
         ws.wait_event("status", lambda a: a == ["offline"], timeout=60)
         ws.console_contains("bye")
+        # Every change is also pushed to the Panel, in order.
+        path = "/servers/{}/container/status".format(S1)
+        wanted = [["offline", "starting"], ["starting", "running"], ["running", "stopping"], ["stopping", "offline"]]
+
+        def pushed():
+            seen = [[r["body"]["data"]["previous_state"], r["body"]["data"]["new_state"]] for r in panel_requests(path, "POST")]
+            it = iter(seen)
+            return all(w in it for w in wanted)
+
+        wait_for(pushed, 10, what="state changes pushed to the panel")
     finally:
         ws.close()
 

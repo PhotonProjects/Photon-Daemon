@@ -275,10 +275,12 @@ impl Server {
     /// Does nothing when the state is unchanged. Going offline also clears the live usage
     /// figures so that a stopped server does not keep reporting its last sample.
     pub fn set_state(&self, next: ProcessState) {
+        let mut previous = next;
         let changed = self.state.send_if_modified(|cur| {
             if *cur == next {
                 return false;
             }
+            previous = *cur;
             *cur = next;
             true
         });
@@ -286,6 +288,9 @@ impl Server {
             return;
         }
         tracing::debug!(server = %self.uuid, state = %next, "server state changed");
+        if let Some(client) = &self.client {
+            push_state_change(client.clone(), self.uuid.clone(), previous, next);
+        }
         {
             let mut r = self.resources.lock().expect("resources lock poisoned");
             r.state = next;
@@ -445,4 +450,40 @@ fn decode(raw: &RawServerData) -> Result<(ServerConfiguration, ProcessConfigurat
             .context("invalid process configuration received from the panel")?
     };
     Ok((cfg, process))
+}
+
+/// Queues a state change notification for the Panel. Pushes go through one
+/// background task in order, so the Panel sees the changes of a server in the
+/// order they happened; the caller (often the console reader) never waits for
+/// the Panel. When the Panel is slow or unreachable and the queue is full,
+/// notifications are dropped: the Panel also learns the state from the
+/// websocket and the next changes.
+fn push_state_change(client: remote::Client, uuid: String, previous: ProcessState, new: ProcessState) {
+    type Push = (remote::Client, String, ProcessState, ProcessState);
+    static QUEUE: std::sync::OnceLock<tokio::sync::mpsc::Sender<Push>> = std::sync::OnceLock::new();
+    // The first push spawns the task, which needs a runtime.
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let tx = QUEUE.get_or_init(|| {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Push>(1024);
+        tokio::spawn(async move {
+            while let Some((client, uuid, previous, new)) = rx.recv().await {
+                match client.push_state_change(&uuid, previous, new).await {
+                    Ok(()) => {}
+                    // Pterodactyl panels have no such route.
+                    Err(remote::RemoteError::Http { status, .. }) if status == reqwest::StatusCode::NOT_FOUND => {
+                        tracing::debug!(server = %uuid, "the panel does not track container status changes")
+                    }
+                    Err(e) => {
+                        tracing::warn!(server = %uuid, error = %e, "unable to push the server state to the panel")
+                    }
+                }
+            }
+        });
+        tx
+    });
+    if tx.try_send((client, uuid, previous, new)).is_err() {
+        tracing::debug!("state change notification queue full, dropping one");
+    }
 }

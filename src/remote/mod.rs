@@ -344,6 +344,19 @@ impl Client {
             .map(|_| ())
     }
 
+    /// Notifies the Panel of a process state change
+    /// (`/servers/{uuid}/container/status`, a Pelican addition). Panels
+    /// without the route (Pterodactyl) answer 404.
+    pub async fn push_state_change(
+        &self,
+        uuid: &str,
+        previous: crate::environment::ProcessState,
+        new: crate::environment::ProcessState,
+    ) -> Result<(), RemoteError> {
+        let body = serde_json::json!({ "data": { "previous_state": previous.as_str(), "new_state": new.as_str() } });
+        self.post(&format!("/servers/{uuid}/container/status"), &body).await.map(|_| ())
+    }
+
     /// Sends a batch of activity entries as `{"data": [...]}`.
     pub async fn send_activity_logs(&self, data: &[crate::activity::Activity]) -> Result<(), RemoteError> {
         self.post("/activity", &serde_json::json!({ "data": data })).await.map(|_| ())
