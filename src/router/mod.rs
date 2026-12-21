@@ -11,7 +11,7 @@ mod websocket;
 
 pub use error::ApiError;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -256,23 +256,74 @@ fn spawn_certificate_reload(tls: axum_server::tls_rustls::RustlsConfig, cert: St
 
 /// IP of the client, honouring `X-Forwarded-For` from trusted proxies.
 pub fn client_ip(headers: &axum::http::HeaderMap, peer: Option<SocketAddr>) -> String {
-    let peer_ip = peer.map(|p| p.ip());
+    let Some(peer_ip) = peer.map(|p| p.ip()) else { return String::new() };
     let cfg = config::get();
-    if let Some(ip) = peer_ip {
-        let trusted = cfg.api.trusted_proxies.iter().any(|t| {
-            t.parse::<ipnet::IpNet>().map(|n| n.contains(&ip)).unwrap_or(false)
-                || t.parse::<std::net::IpAddr>().map(|a| a == ip).unwrap_or(false)
-        });
-        if trusted {
-            if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-                && let Some(first) = fwd.split(',').next()
-            {
-                return first.trim().to_string();
-            }
-            if let Some(real) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-                return real.trim().to_string();
+    resolve_client_ip(headers, peer_ip, &cfg.api.trusted_proxies).to_string()
+}
+
+fn is_trusted(ip: &IpAddr, proxies: &[String]) -> bool {
+    proxies.iter().any(|t| {
+        t.parse::<ipnet::IpNet>().map(|n| n.contains(ip)).unwrap_or(false)
+            || t.parse::<IpAddr>().map(|a| a == *ip).unwrap_or(false)
+    })
+}
+
+fn parse_ip(s: &str) -> Option<IpAddr> {
+    let s = s.trim();
+    s.parse::<IpAddr>().ok().or_else(|| s.parse::<SocketAddr>().ok().map(|a| a.ip()))
+}
+
+/// Every proxy appends the address it received the request from to
+/// `X-Forwarded-For`, so only the entries added by trusted proxies can be
+/// believed: the client is the rightmost address that is not a trusted proxy
+/// (anything on its left may be forged by the client itself).
+fn resolve_client_ip(headers: &axum::http::HeaderMap, peer: IpAddr, proxies: &[String]) -> IpAddr {
+    if !is_trusted(&peer, proxies) {
+        return peer;
+    }
+    let forwarded: Vec<&str> =
+        headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).collect();
+    if !forwarded.is_empty() {
+        let mut client = peer;
+        for entry in forwarded.iter().rev() {
+            let Some(ip) = parse_ip(entry) else { break };
+            client = ip;
+            if !is_trusted(&ip, proxies) {
+                break;
             }
         }
+        return client;
     }
-    peer_ip.map(|i| i.to_string()).unwrap_or_default()
+    headers.get("x-real-ip").and_then(|v| v.to_str().ok()).and_then(parse_ip).unwrap_or(peer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderMap;
+
+    fn resolve(xff: &[&str], peer: &str) -> String {
+        let mut h = HeaderMap::new();
+        for v in xff {
+            h.append("x-forwarded-for", v.parse().unwrap());
+        }
+        let proxies = vec!["10.0.0.0/8".to_string(), "192.168.1.1".to_string()];
+        resolve_client_ip(&h, peer.parse().unwrap(), &proxies).to_string()
+    }
+
+    #[test]
+    fn forwarded_for() {
+        // Untrusted peers cannot set the client address.
+        assert_eq!(resolve(&["1.1.1.1"], "8.8.8.8"), "8.8.8.8");
+        assert_eq!(resolve(&["1.1.1.1"], "10.0.0.2"), "1.1.1.1");
+        // A forged leftmost entry is ignored.
+        assert_eq!(resolve(&["6.6.6.6, 1.1.1.1"], "10.0.0.2"), "1.1.1.1");
+        assert_eq!(resolve(&["6.6.6.6", "1.1.1.1, 10.0.0.3"], "192.168.1.1"), "1.1.1.1");
+        // Only trusted hops: the leftmost one.
+        assert_eq!(resolve(&["10.0.0.4, 10.0.0.3"], "10.0.0.2"), "10.0.0.4");
+        // Garbage stops the walk at the last trusted hop.
+        assert_eq!(resolve(&["1.1.1.1, nope, 10.0.0.3"], "10.0.0.2"), "10.0.0.3");
+        assert_eq!(resolve(&[], "10.0.0.2"), "10.0.0.2");
+        assert_eq!(resolve(&["[2001:db8::1]:443"], "10.0.0.2"), "2001:db8::1");
+    }
 }

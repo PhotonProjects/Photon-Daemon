@@ -190,7 +190,7 @@ pub struct Deauthorize {
 
 pub async fn post_deauthorize(Json(body): Json<Deauthorize>) -> Response {
     tracing::debug!(user = %body.user, servers = body.servers.len(), "revoking user sessions");
-    events::revoke(events::Revocation { user: Some(body.user), servers: body.servers });
+    events::revoke(events::Revocation { user: Some(body.user), servers: body.servers, jtis: vec![] });
     StatusCode::NO_CONTENT.into_response()
 }
 

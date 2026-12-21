@@ -62,6 +62,32 @@ struct UploadToken {
     user_uuid: String,
     #[serde(default)]
     scope: Option<String>,
+    // Claims of the other token kinds. Unscoped (legacy) tokens are told apart
+    // by their shape: a websocket or download token must not grant uploads.
+    #[serde(default)]
+    permissions: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    file_path: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    backup_uuid: Option<serde::de::IgnoredAny>,
+}
+
+impl UploadToken {
+    fn grants_upload(&self) -> bool {
+        match &self.scope {
+            Some(_) => has_scope(&self.scope, "file-upload"),
+            None => self.permissions.is_none() && self.file_path.is_none() && self.backup_uuid.is_none(),
+        }
+    }
+}
+
+/// Download tokens are single use, but consumed identifiers only live in
+/// memory: tokens issued before the daemon booted could be replayed.
+fn check_boot(reg: &jwt::RegisteredClaims) -> Result<(), ApiError> {
+    if crate::events::issued_before_boot(reg.iat) {
+        return Err(ApiError::forbidden("The provided token was issued before the daemon started."));
+    }
+    Ok(())
 }
 
 fn attachment(name: &str) -> HeaderValue {
@@ -79,6 +105,7 @@ pub async fn get_backup(
     if !has_scope(&t.scope, "backup-download") {
         return Err(ApiError::forbidden("The provided token does not grant access to backups."));
     }
+    check_boot(&reg)?;
     jwt::consume_unique_id(&t.unique_id, reg.exp).map_err(|e| ApiError::forbidden(e.to_string()))?;
     if state.manager.get(&t.server_uuid).is_none() {
         return Err(ApiError::not_found("The requested resource does not exist on this instance."));
@@ -106,6 +133,7 @@ pub async fn get_file(State(state): State<AppState>, Query(q): Query<HashMap<Str
     if !has_scope(&t.scope, "file-download") {
         return Err(ApiError::forbidden("The provided token does not grant access to files."));
     }
+    check_boot(&reg)?;
     jwt::consume_unique_id(&t.unique_id, reg.exp).map_err(|e| ApiError::forbidden(e.to_string()))?;
     let s = state
         .manager
@@ -145,7 +173,7 @@ pub async fn post_upload(
     mut multipart: Multipart,
 ) -> ApiResult<Response> {
     let (_, t): (_, UploadToken) = decode(&q)?;
-    if !has_scope(&t.scope, "file-upload") {
+    if !t.grants_upload() {
         return Err(ApiError::forbidden("The provided token does not grant upload access."));
     }
     let s = state
@@ -167,8 +195,9 @@ pub async fn post_upload(
         let path = join(&directory, &name);
         let stream = field.map_err(std::io::Error::other);
         let reader = Limited { inner: tokio_util::io::StreamReader::new(stream), remaining: limit };
+        // On failure the filesystem already removed what it created; deleting
+        // `path` here could destroy a pre-existing file or directory.
         if let Err(e) = s.filesystem().write_file(&path, reader).await {
-            let _ = s.filesystem().delete(&path).await;
             return Err(match e {
                 crate::filesystem::FsError::Io(io) if io.to_string().contains("maximum upload size") => {
                     ApiError::bad_request(format!(
@@ -190,7 +219,22 @@ pub async fn post_upload(
 
 #[cfg(test)]
 mod tests {
-    use super::has_scope;
+    use super::{UploadToken, has_scope};
+
+    fn upload(claims: serde_json::Value) -> bool {
+        serde_json::from_value::<UploadToken>(claims).unwrap().grants_upload()
+    }
+
+    #[test]
+    fn upload_tokens() {
+        assert!(upload(serde_json::json!({"server_uuid": "s", "user_uuid": "u"})));
+        assert!(upload(serde_json::json!({"server_uuid": "s", "scope": "file-upload"})));
+        assert!(!upload(serde_json::json!({"server_uuid": "s", "scope": "websocket"})));
+        // Legacy unscoped tokens of another kind.
+        assert!(!upload(serde_json::json!({"server_uuid": "s", "permissions": ["*"]})));
+        assert!(!upload(serde_json::json!({"server_uuid": "s", "file_path": "/a"})));
+        assert!(!upload(serde_json::json!({"server_uuid": "s", "backup_uuid": "b"})));
+    }
 
     #[test]
     fn scopes() {

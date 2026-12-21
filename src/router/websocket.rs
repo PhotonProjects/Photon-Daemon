@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -24,8 +24,13 @@ use crate::events::{self, Event, EventScope};
 use crate::jwt;
 use crate::server::{PowerAction, PowerError, Server};
 
-/// Maximum simultaneous websocket connections per server.
+/// Maximum simultaneous authenticated websocket connections per server.
 const MAX_CONNECTIONS_PER_SERVER: usize = 30;
+/// Maximum simultaneous connections from one address that have not
+/// authenticated yet, so anonymous clients cannot take every server slot.
+const MAX_PENDING_PER_IP: usize = 20;
+/// Largest accepted frame/message from a client.
+const MAX_INBOUND_SIZE: usize = 64 * 1024;
 /// Time allowed to send the `auth` message after connecting.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const GENERIC_ERROR: &str = "An unexpected error was encountered while handling this request.";
@@ -40,33 +45,44 @@ const PERM_INSTALL: &str = "admin.websocket.install";
 const PERM_TRANSFER: &str = "admin.websocket.transfer";
 const PERM_BACKUPS: &str = "backup.read";
 
-fn connections() -> &'static Mutex<HashMap<String, usize>> {
-    static C: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(HashMap::new()))
+/// Counts connections per key (server or address) up to a limit.
+struct Slots {
+    limit: usize,
+    used: LazyLock<Mutex<HashMap<String, usize>>>,
 }
 
-/// Decrements the connection counter of a server when dropped.
-struct ConnectionGuard(String);
+impl Slots {
+    const fn new(limit: usize) -> Self {
+        Self { limit, used: LazyLock::new(|| Mutex::new(HashMap::new())) }
+    }
 
-impl ConnectionGuard {
-    fn acquire(server: &str) -> Option<Self> {
-        let mut c = connections().lock().expect("ws connections lock poisoned");
-        let n = c.entry(server.to_string()).or_insert(0);
-        if *n >= MAX_CONNECTIONS_PER_SERVER {
+    fn acquire(&'static self, key: &str) -> Option<Slot> {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let n = used.entry(key.to_string()).or_insert(0);
+        if *n >= self.limit {
             return None;
         }
         *n += 1;
-        Some(Self(server.to_string()))
+        Some(Slot { slots: self, key: key.to_string() })
     }
 }
 
-impl Drop for ConnectionGuard {
+static SERVER_SLOTS: Slots = Slots::new(MAX_CONNECTIONS_PER_SERVER);
+static PENDING_SLOTS: Slots = Slots::new(MAX_PENDING_PER_IP);
+
+/// Releases its slot when dropped.
+struct Slot {
+    slots: &'static Slots,
+    key: String,
+}
+
+impl Drop for Slot {
     fn drop(&mut self) {
-        let mut c = connections().lock().expect("ws connections lock poisoned");
-        if let Some(n) = c.get_mut(&self.0) {
+        let mut used = self.slots.used.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = used.get_mut(&self.key) {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                c.remove(&self.0);
+                used.remove(&self.key);
             }
         }
     }
@@ -89,18 +105,14 @@ pub async fn handler(
         tracing::debug!(server = %uuid, origin, "refusing websocket connection from unknown origin");
         return ApiError::forbidden("Origin not allowed.").into_response();
     }
-    let Some(guard) = ConnectionGuard::acquire(&uuid) else {
-        return ApiError::new(
-            axum::http::StatusCode::TOO_MANY_REQUESTS,
-            "Too many websocket connections for this server.",
-        )
-        .into_response();
-    };
     let ip = client_ip(&headers, Some(peer));
-    ws.max_message_size(64 * 1024).on_upgrade(move |socket| async move {
-        let _guard = guard;
-        Session::new(server, ip).run(socket).await;
-    })
+    let Some(pending) = PENDING_SLOTS.acquire(&ip) else {
+        return ApiError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "Too many pending websocket connections.")
+            .into_response();
+    };
+    ws.max_message_size(MAX_INBOUND_SIZE)
+        .max_frame_size(MAX_INBOUND_SIZE)
+        .on_upgrade(move |socket| Session::new(server, ip, pending).run(socket))
 }
 
 #[derive(Deserialize)]
@@ -162,6 +174,10 @@ impl Limiter {
 struct Session {
     server: Arc<Server>,
     ip: String,
+    /// Held until the first successful authentication.
+    pending: Option<Slot>,
+    /// Server connection slot, taken on the first successful authentication.
+    slot: Option<Slot>,
     auth: Option<Auth>,
     ever_authenticated: bool,
     limiter: Limiter,
@@ -175,10 +191,12 @@ enum Flow {
 }
 
 impl Session {
-    fn new(server: Arc<Server>, ip: String) -> Self {
+    fn new(server: Arc<Server>, ip: String, pending: Slot) -> Self {
         Self {
             server,
             ip,
+            pending: Some(pending),
+            slot: None,
             auth: None,
             ever_authenticated: false,
             limiter: Limiter { tokens: Limiter::BURST, last: Instant::now() },
@@ -216,7 +234,10 @@ impl Session {
                 },
                 rv = revocations.recv() => {
                     if let Ok(r) = rv {
-                        let revoked = self.auth.as_ref().map(|a| r.matches(&a.user, self.server.uuid())).unwrap_or(false);
+                        let revoked = self
+                            .auth
+                            .as_ref()
+                            .is_some_and(|a| r.matches(&a.user, self.server.uuid(), a.jti.as_deref()));
                         if revoked {
                             let _ = send(&mut socket, msg("jwt error", &["permissions revoked"])).await;
                             break;
@@ -394,13 +415,21 @@ impl Session {
             expiring_sent: false,
         };
         let valid_scope = crate::router::download::has_scope(&claims.scope, "websocket");
-        let denied = auth.jti.as_deref().map(|j| self.server.is_jti_denied(j)).unwrap_or(false)
+        let denied = auth.jti.as_deref().is_some_and(|j| self.server.is_jti_denied(j, reg.iat))
             || events::token_denied(self.server.uuid(), &auth.user, reg.iat);
         if claims.server_uuid != self.server.uuid() || !auth.can(PERM_CONNECT) || !valid_scope || denied {
             let _ = send(socket, msg("jwt error", &["you do not have permission to connect to this server"])).await;
             return Flow::Close;
         }
         let first = !self.ever_authenticated;
+        if first {
+            let Some(slot) = SERVER_SLOTS.acquire(self.server.uuid()) else {
+                let _ = send(socket, msg("jwt error", &["too many connections to this server"])).await;
+                return Flow::Close;
+            };
+            self.slot = Some(slot);
+            self.pending = None;
+        }
         self.auth = Some(auth);
         self.ever_authenticated = true;
         if send(socket, msg("auth success", &[])).await.is_err() {
@@ -439,6 +468,17 @@ mod tests {
         };
         assert!(a.can(PERM_ERRORS));
         assert!(!a.can(PERM_START));
+    }
+
+    #[test]
+    fn slots() {
+        static S: Slots = Slots::new(2);
+        let a = S.acquire("k").unwrap();
+        let _b = S.acquire("k").unwrap();
+        assert!(S.acquire("k").is_none());
+        assert!(S.acquire("other").is_some());
+        drop(a);
+        assert!(S.acquire("k").is_some());
     }
 
     #[test]

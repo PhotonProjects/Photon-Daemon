@@ -498,11 +498,11 @@ async fn sftp_end_to_end() {
         let fs = sftp(&alice).await;
         // Give the connection task a moment to subscribe to revocations.
         tokio::time::sleep(Duration::from_millis(200)).await;
-        events::revoke(Revocation { user: Some(READER.into()), servers: vec![] });
-        events::revoke(Revocation { user: Some(ALICE.into()), servers: vec!["another-server".into()] });
+        events::revoke(Revocation { user: Some(READER.into()), servers: vec![], jtis: vec![] });
+        events::revoke(Revocation { user: Some(ALICE.into()), servers: vec!["another-server".into()], jtis: vec![] });
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(fs.metadata("/big.bin").await.is_ok(), "unrelated revocations are ignored");
-        events::revoke(Revocation { user: Some(ALICE.into()), servers: vec![SERVER_UUID.into()] });
+        events::revoke(Revocation { user: Some(ALICE.into()), servers: vec![SERVER_UUID.into()], jtis: vec![] });
         wait_until(|| alice.handle.is_closed(), "revoked session to be closed").await;
         assert!(fs.metadata("/big.bin").await.is_err());
     }

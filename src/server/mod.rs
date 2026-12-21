@@ -305,7 +305,7 @@ impl Server {
         let was_suspended = self.is_suspended();
         self.update_configuration(&raw)?;
         if self.is_suspended() && !was_suspended {
-            events::revoke(events::Revocation { user: None, servers: vec![self.uuid.clone()] });
+            events::revoke(events::Revocation { user: None, servers: vec![self.uuid.clone()], jtis: vec![] });
             if self.state() != ProcessState::Offline {
                 tracing::info!(server = %self.uuid, "server has been suspended, stopping it");
                 let me = self.clone();
@@ -324,18 +324,34 @@ impl Server {
         Ok(())
     }
 
-    /// Records the identifiers of websocket tokens the Panel revoked.
+    /// Records the identifiers of websocket tokens the Panel revoked and
+    /// closes the sessions using them. Panels derive the identifier from the
+    /// (user, server) pair, so only tokens issued up to now are denied: the
+    /// user can still connect with a token issued afterwards.
     pub fn deny_jtis(&self, jtis: &[String]) {
-        let now = chrono::Utc::now().timestamp();
-        let mut d = self.denied_jtis.lock().expect("jti lock poisoned");
-        d.retain(|_, at| now - *at < 3600);
-        for j in jtis {
-            d.insert(j.clone(), now);
+        let jtis: Vec<String> = jtis.iter().filter(|j| !j.is_empty()).cloned().collect();
+        if jtis.is_empty() {
+            return;
         }
+        let now = chrono::Utc::now().timestamp();
+        {
+            let mut d = self.denied_jtis.lock().expect("jti lock poisoned");
+            d.retain(|_, at| now - *at < 3600);
+            for j in &jtis {
+                d.insert(j.clone(), now);
+            }
+        }
+        events::revoke(events::Revocation { user: None, servers: vec![self.uuid.clone()], jtis });
     }
 
-    pub fn is_jti_denied(&self, jti: &str) -> bool {
-        self.denied_jtis.lock().expect("jti lock poisoned").contains_key(jti)
+    /// Returns true when a token with identifier `jti`, issued at `iat`
+    /// (seconds), was revoked.
+    pub fn is_jti_denied(&self, jti: &str, iat: Option<i64>) -> bool {
+        match self.denied_jtis.lock().expect("jti lock poisoned").get(jti) {
+            None => false,
+            // Without `iat` the token cannot be proven newer than the denial.
+            Some(at) => iat.is_none_or(|iat| iat <= *at),
+        }
     }
 
     /// Path of the installation log of this server.

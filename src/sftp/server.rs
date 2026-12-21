@@ -236,7 +236,7 @@ async fn run_connection(
             rev = next_revocation(&mut revocations) => match rev {
                 Ok(r) => {
                     if let Some(id) = &identity
-                        && r.matches(&id.user, &id.server)
+                        && r.matches(&id.user, &id.server, None)
                         && force_close_at.is_none()
                     {
                         tracing::info!(%ip, user = %id.user, server = %id.server, "sftp session revoked");

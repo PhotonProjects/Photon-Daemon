@@ -213,7 +213,7 @@ impl Manager {
         let Some(s) = self.get(uuid) else { return Ok(()) };
         s.ctx.cancel();
         s.events().publish(Event::Deleted);
-        events::revoke(events::Revocation { user: None, servers: vec![uuid.to_string()] });
+        events::revoke(events::Revocation { user: None, servers: vec![uuid.to_string()], jtis: vec![] });
         self.downloads.cancel_server(uuid);
         if let Some(t) = self.transfers.get(uuid) {
             t.cancel();

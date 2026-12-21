@@ -131,19 +131,25 @@ impl Bus {
 }
 
 /// A request to terminate websocket and SFTP sessions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Revocation {
     /// Only sessions of this user are closed. `None` targets every user.
     pub user: Option<String>,
     /// Only sessions attached to these servers are closed. Empty targets
     /// every server.
     pub servers: Vec<String>,
+    /// Only websocket sessions authenticated with a token carrying one of
+    /// these identifiers are closed. Empty targets every session.
+    pub jtis: Vec<String>,
 }
 
 impl Revocation {
-    pub fn matches(&self, user: &str, server: &str) -> bool {
+    /// `jti` is the token identifier of the session, if any (SFTP sessions
+    /// have none and never match a revocation targeting identifiers).
+    pub fn matches(&self, user: &str, server: &str, jti: Option<&str>) -> bool {
         self.user.as_deref().is_none_or(|u| u == user)
             && (self.servers.is_empty() || self.servers.iter().any(|s| s == server))
+            && (self.jtis.is_empty() || jti.is_some_and(|j| self.jtis.iter().any(|x| x == j)))
     }
 }
 
@@ -240,12 +246,17 @@ mod tests {
 
     #[test]
     fn revocation_matching() {
-        let r = Revocation { user: Some("u".into()), servers: vec![] };
-        assert!(r.matches("u", "any"));
-        assert!(!r.matches("x", "any"));
-        let r = Revocation { user: None, servers: vec!["s".into()] };
-        assert!(r.matches("anyone", "s"));
-        assert!(!r.matches("anyone", "t"));
+        let r = Revocation { user: Some("u".into()), servers: vec![], jtis: vec![] };
+        assert!(r.matches("u", "any", None));
+        assert!(!r.matches("x", "any", None));
+        let r = Revocation { user: None, servers: vec!["s".into()], jtis: vec![] };
+        assert!(r.matches("anyone", "s", Some("j")));
+        assert!(!r.matches("anyone", "t", None));
+        let r = Revocation { servers: vec!["s".into()], jtis: vec!["j1".into()], ..Default::default() };
+        assert!(r.matches("anyone", "s", Some("j1")));
+        assert!(!r.matches("anyone", "s", Some("j2")));
+        assert!(!r.matches("anyone", "s", None), "sessions without a token identifier");
+        assert!(!r.matches("anyone", "t", Some("j1")));
     }
 
     #[test]
@@ -254,13 +265,13 @@ mod tests {
         let now = now_secs() as i64;
         assert!(!token_denied("srv-a", "user-a", Some(now)));
         assert!(token_denied("srv-a", "user-a", Some(now - 3600)), "token issued before boot");
-        revoke(Revocation { user: Some("user-a".into()), servers: vec!["srv-a".into()] });
+        revoke(Revocation { user: Some("user-a".into()), servers: vec!["srv-a".into()], jtis: vec![] });
         assert!(token_denied("srv-a", "user-a", Some(now)));
         assert!(token_denied("srv-a", "user-a", None));
         assert!(!token_denied("srv-b", "user-a", Some(now)));
         assert!(!token_denied("srv-a", "user-b", Some(now)));
         assert!(!token_denied("srv-a", "user-a", Some(now + 2)), "token issued after the revocation");
-        revoke(Revocation { user: Some("user-c".into()), servers: vec![] });
+        revoke(Revocation { user: Some("user-c".into()), servers: vec![], jtis: vec![] });
         assert!(token_denied("srv-z", "user-c", Some(now)));
     }
 }

@@ -30,6 +30,7 @@ import urllib3
 
 urllib3.disable_warnings()
 from websockets.sync.client import connect as ws_connect
+from websockets.exceptions import ConnectionClosed
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = "/tmp/photon-e2e"
@@ -127,7 +128,7 @@ def volume(node, server):
 class Ws:
     """Small helper around a websocket connection that buffers events."""
 
-    def __init__(self, node, server, permissions=None, user=None, scope="websocket"):
+    def __init__(self, node, server, permissions=None, user=None, scope="websocket", jti=None):
         self.node, self.server = node, server
         self.user = user or str(uuidlib.uuid4())
         self.conn = ws_connect(
@@ -136,9 +137,12 @@ class Ws:
             open_timeout=10,
         )
         self.events = []
+        self.closed = False
         claims = {"user_uuid": self.user, "server_uuid": server, "permissions": permissions or ["*"]}
         if scope:
             claims["scope"] = scope  # current panels always send it; older ones do not
+        if jti:
+            claims["jti"] = jti
         self.send("auth", jwt(node, claims))
         self.wait_event("auth success")
 
@@ -146,6 +150,9 @@ class Ws:
         self.conn.send(json.dumps({"event": event, "args": list(args)}))
 
     def pump(self, timeout=0.2):
+        if self.closed:
+            time.sleep(timeout)
+            return
         try:
             while True:
                 msg = self.conn.recv(timeout=timeout)
@@ -153,6 +160,8 @@ class Ws:
                 timeout = 0.01
         except TimeoutError:
             pass
+        except ConnectionClosed:
+            self.closed = True
 
     def wait_event(self, event, pred=None, timeout=30):
         end = time.time() + timeout
@@ -487,6 +496,34 @@ def t_deauthorize():
     Ws("node1", S1, user=user).close()
 
 
+def t_ws_deny():
+    user = str(uuidlib.uuid4())
+    # Panels derive the identifier from the (user, server) pair.
+    jti = hashlib.md5((user + S1).encode()).hexdigest()
+    old_token = jwt("node1", {"user_uuid": user, "server_uuid": S1, "permissions": ["*"], "scope": "websocket", "jti": jti})
+    ws = Ws("node1", S1, user=user, jti=jti)
+    bystander = Ws("node1", S1)
+    try:
+        r = api("node1", "POST", "/api/servers/{}/ws/deny".format(S1), json={"jtis": [jti]})
+        assert r.status_code == 204, r.status_code
+        ws.wait_event("jwt error", timeout=10)
+        ws.pump(1.0)
+        assert ws.closed, "websocket still open after ws/deny"
+        bystander.send("send stats")
+        bystander.wait_event("stats", timeout=10)
+    finally:
+        ws.close()
+        bystander.close()
+    again = ws_connect("ws://127.0.0.1:8080/api/servers/{}/ws".format(S1), additional_headers={"Origin": PANEL}, open_timeout=5)
+    again.send(json.dumps({"event": "auth", "args": [old_token]}))
+    msg = json.loads(again.recv(timeout=5))
+    assert msg["event"] == "jwt error", "denied token accepted: {}".format(msg)
+    again.close()
+    # the same identifier issued after the denial is accepted
+    time.sleep(1.1)
+    Ws("node1", S1, user=user, jti=jti).close()
+
+
 def fpath(path):
     return "/api/servers/{}/files/{}".format(S1, path)
 
@@ -586,6 +623,15 @@ def t_upload_download():
     assert requests.get("http://127.0.0.1:8080/download/file?token=" + bad, timeout=30).status_code in (401, 403)
     expired = jwt("node1", {"server_uuid": S1, "file_path": "/uploads/up1.txt", "unique_id": uuidlib.uuid4().hex}, ttl=-60)
     assert requests.get("http://127.0.0.1:8080/download/file?token=" + expired, timeout=30).status_code in (401, 403)
+    # a (legacy, unscoped) websocket token does not grant uploads
+    wstok = jwt("node1", {"server_uuid": S1, "user_uuid": "u", "permissions": ["*"]})
+    r = requests.post("http://127.0.0.1:8080/upload/file?token={}&directory=/".format(wstok), files=[("files", ("x.txt", b"x"))], timeout=30)
+    assert r.status_code in (401, 403), "upload with a websocket token ({})".format(r.status_code)
+    # a failed upload over an existing directory leaves it intact
+    tok = jwt("node1", {"server_uuid": S1, "user_uuid": str(uuidlib.uuid4()), "unique_id": uuidlib.uuid4().hex})
+    r = requests.post("http://127.0.0.1:8080/upload/file?token={}&directory=/".format(tok), files=[("files", ("uploads", b"x"))], timeout=30)
+    assert r.status_code >= 400, r.status_code
+    assert os.path.exists(os.path.join(volume("node1", S1), "uploads/up2.txt")), "existing directory removed by a failed upload"
 
 
 def t_remote_pull():
@@ -923,6 +969,7 @@ def main():
             ("power: api, crash detection, kill", t_power_api_and_crash),
             ("websocket: permissions & origin", t_ws_permissions),
             ("websocket: deauthorize", t_deauthorize),
+            ("websocket: ws/deny", t_ws_deny),
             ("files: operations", t_files),
             ("files: sandbox & limits", t_files_security),
             ("files: upload & download tokens", t_upload_download),
