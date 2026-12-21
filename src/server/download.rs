@@ -250,9 +250,23 @@ pub fn is_public(ip: IpAddr) -> bool {
                 return is_public(IpAddr::V4(v4));
             }
             let seg = v6.segments();
+            let embedded = |hi: u16, lo: u16| IpAddr::V4(std::net::Ipv4Addr::from(((hi as u32) << 16) | lo as u32));
+            // Translation prefixes reach the IPv4 address they embed, which must be public too:
+            // NAT64 (64:ff9b::/96) and 6to4 (2002::/16).
+            if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return is_public(embedded(seg[6], seg[7]));
+            }
+            if seg[0] == 0x2002 {
+                return is_public(embedded(seg[1], seg[2]));
+            }
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
+                // IPv4-compatible (::a.b.c.d, deprecated), local-use NAT64 (64:ff9b:1::/48)
+                // and Teredo (2001::/32): the IPv4 side cannot be checked, refuse them.
+                || seg[..6] == [0, 0, 0, 0, 0, 0]
+                || (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1)
+                || (seg[0] == 0x2001 && seg[1] == 0)
                 || (seg[0] & 0xfe00) == 0xfc00 // unique local
                 || (seg[0] & 0xffc0) == 0xfe80 // link local
                 || (seg[0] & 0xffc0) == 0xfec0 // site local
@@ -302,6 +316,9 @@ fn download_client() -> Result<reqwest::Client> {
     });
     let mut b = reqwest::Client::builder()
         .user_agent(format!("Photon Daemon/v{}", crate::VERSION))
+        // A proxy from the environment would resolve the target itself, bypassing the
+        // address checks of the resolver below.
+        .no_proxy()
         .dns_resolver(Arc::new(SafeResolver))
         .redirect(policy)
         .connect_timeout(Duration::from_secs(15))
@@ -333,13 +350,17 @@ fn filename_from_header(v: &str) -> Option<String> {
 }
 
 /// Keeps only the last path component of `name`, so that it cannot leave the target
-/// directory. Truncated to 255 characters, which non-ASCII names may still exceed in bytes.
+/// directory. Truncated to 255 bytes (the usual file name limit), on a character boundary.
 fn sanitize_file_name(name: &str) -> Option<String> {
     let name = name.rsplit(['/', '\\']).next().unwrap_or("").trim();
     if name.is_empty() || name == "." || name == ".." || name.contains('\0') {
         return None;
     }
-    Some(name.chars().take(255).collect())
+    let mut end = name.len().min(255);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(name[..end].to_string())
 }
 
 /// Counts bytes read and aborts when the download is cancelled.
@@ -423,10 +444,16 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:127.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "2002:c0a8:0101::1",
+            "64:ff9b:1::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "::10.0.0.1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip} must be refused");
         }
-        for ip in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+        for ip in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "64:ff9b::808:808", "2002:0101:0101::1"] {
             assert!(is_public(ip.parse().unwrap()), "{ip} must be allowed");
         }
     }
@@ -464,5 +491,6 @@ mod tests {
         assert_eq!(filename_from_header("attachment; filename*=UTF-8''my%20file.zip").as_deref(), Some("my file.zip"));
         assert_eq!(sanitize_file_name("../../etc/passwd").as_deref(), Some("passwd"));
         assert_eq!(sanitize_file_name(".."), None);
+        assert_eq!(sanitize_file_name(&"é".repeat(200)).unwrap().len(), 254);
     }
 }
