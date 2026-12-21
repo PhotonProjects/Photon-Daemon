@@ -326,8 +326,6 @@ pub async fn post_transfer(
     ServerParam(s): ServerParam,
     Json(body): Json<TransferRequest>,
 ) -> ApiResult<Response> {
-    // Early answer only: the transfer is registered later by `run_outgoing`,
-    // which drops (with a warning) a concurrent request that passed this check.
     if s.is_transferring() || state.manager.transfers.get(s.uuid()).is_some() {
         return Err(ApiError::conflict("A transfer is already in progress for this server."));
     }
@@ -341,9 +339,17 @@ pub async fn post_transfer(
     // Panels send the token with or without the `Bearer ` prefix; it is used
     // as a full `Authorization` value.
     let token = if body.token.starts_with("Bearer ") { body.token } else { format!("Bearer {}", body.token) };
+    // Registered (atomically) and flagged before answering, so that a concurrent request gets
+    // a conflict and no power action starts the server in between.
+    let registration = state
+        .manager
+        .transfers
+        .register(s.uuid(), false)
+        .map_err(|_| ApiError::conflict("A transfer is already in progress for this server."))?;
+    s.set_transferring(true);
     transfer::status(&s, "pending");
     let manager = state.manager.clone();
-    tokio::spawn(transfer::run_outgoing(manager, s, body.url, token));
+    tokio::spawn(transfer::run_outgoing(manager, s, registration, body.url, token));
     Ok(StatusCode::ACCEPTED.into_response())
 }
 

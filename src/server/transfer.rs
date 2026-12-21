@@ -171,20 +171,19 @@ pub async fn push(server: Arc<Server>, transfer: Arc<Transfer>, url: String, tok
     Ok(())
 }
 
-/// Runs an outgoing transfer, reporting failures to the Panel.
+/// Runs an outgoing transfer, already registered by the caller (registering is what makes
+/// concurrent requests fail), and reports failures to the Panel.
 ///
 /// The server stays registered on this node after a successful transfer: the Panel deletes
 /// it once the destination has reported success.
-pub async fn run_outgoing(manager: Arc<super::Manager>, server: Arc<Server>, url: String, token: String) {
+pub async fn run_outgoing(
+    manager: Arc<super::Manager>,
+    server: Arc<Server>,
+    transfer: Arc<Transfer>,
+    url: String,
+    token: String,
+) {
     let uuid = server.uuid().to_string();
-    let transfer = match manager.transfers.register(&uuid, false) {
-        Ok(t) => t,
-        Err(e) => {
-            tracing::warn!(server = %uuid, error = %e, "unable to start transfer");
-            return;
-        }
-    };
-    server.set_transferring(true);
     tracing::info!(server = %uuid, destination = %url, "starting outgoing server transfer");
     let res = push(server.clone(), transfer.clone(), url, token).await;
     manager.transfers.remove(&uuid);

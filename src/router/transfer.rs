@@ -131,31 +131,42 @@ async fn receive(
                 let mut tx = Some(tx);
                 let mut hasher = Sha256::new();
                 let mut received: u64 = 0;
-                loop {
-                    let chunk = tokio::select! {
-                        c = field.chunk() => c?,
-                        _ = cancel.cancelled() => anyhow::bail!("transfer cancelled"),
-                    };
-                    let Some(chunk) = chunk else { break };
-                    hasher.update(&chunk);
-                    received += chunk.len() as u64;
-                    if let Some(sink) = &tx
-                        && sink.send(chunk).await.is_err()
-                    {
-                        // The extractor stopped reading: fail now if it failed,
-                        // otherwise the archive ended before the upload did and
-                        // the trailing bytes still count in the checksum.
-                        tx = None;
-                        if let Some(handle) = extract.take() {
-                            handle.await??;
+                let read: anyhow::Result<()> = async {
+                    loop {
+                        let chunk = tokio::select! {
+                            c = field.chunk() => c?,
+                            _ = cancel.cancelled() => anyhow::bail!("transfer cancelled"),
+                        };
+                        let Some(chunk) = chunk else { break };
+                        hasher.update(&chunk);
+                        received += chunk.len() as u64;
+                        if let Some(sink) = &tx
+                            && sink.send(chunk).await.is_err()
+                        {
+                            // The extractor stopped reading: fail now if it failed,
+                            // otherwise the archive ended before the upload did and
+                            // the trailing bytes still count in the checksum.
+                            tx = None;
+                            if let Some(handle) = extract.take() {
+                                handle.await??;
+                            }
                         }
                     }
+                    Ok(())
                 }
+                .await;
                 // Closing the channel signals the end of the archive to the
-                // extractor.
+                // extractor (or makes it fail after an error). It is waited for
+                // in every case: after a failure the server files are deleted,
+                // which must not race with the extraction.
                 drop(tx);
-                if let Some(handle) = extract.take() {
-                    handle.await??;
+                let extracted = match extract.take() {
+                    Some(handle) => Some(handle.await),
+                    None => None,
+                };
+                read?;
+                if let Some(result) = extracted {
+                    result??;
                 }
                 computed = Some(hex::encode(hasher.finalize()));
                 tracing::debug!(server = %uuid, bytes = received, "transfer archive received");
