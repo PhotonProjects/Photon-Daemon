@@ -203,7 +203,9 @@ These are the routes the Panel expects:
   `POST /upload/file`.
 
 The routes added by Pelican (diagnostics, installation logs, kept backups)
-are included.
+are included, and process state changes are pushed to the Panel
+(`POST /api/remote/servers/{uuid}/container/status`). Panels without this
+route answer 404, which is ignored.
 
 Every `/api/*` route except the websocket and incoming transfers requires
 `Authorization: Bearer <token>`, the node token, compared in constant time.
@@ -251,69 +253,45 @@ In the other direction, the daemon authenticates to the Panel with
 
 ## Comparison with other daemons
 
-Photon Daemon is compared with the three Go daemons of the ecosystem:
+Photon Daemon was benchmarked against the three Go daemons of the ecosystem:
 [Pterodactyl Wings](https://github.com/pterodactyl/wings),
 [Pelican Wings](https://github.com/pelican-dev/wings) and FeatherPanel's
-[FeatherWings](https://github.com/MythicalLTD/FeatherWings). The feature
-columns of the other daemons are based on their public repositories as of
-December 2026.
+[FeatherWings](https://github.com/MythicalLTD/FeatherWings).
 
-### Features
+All four were measured with `tests/e2e/bench.py`, one after the other, under
+the same conditions:
 
-✓ supported, — not supported.
+- **Machine:** Debian 13, Docker 26, 10 threads.
+- **Panel:** the same mock Panel for all of them.
+- **Idle:** the daemon just booted, with no server, measured over 60 seconds.
+- **Load:** 5 servers installed and started, each printing 10 console lines
+  per second, with 2 websocket clients per server (about 108 messages
+  broadcast per second), measured over 60 seconds.
+
+The Go daemons were built from source, only for this measurement, with
+`CGO_ENABLED=0 go build -trimpath -ldflags="-s -w"`: Pelican Wings at commit
+`dd9f16d` and FeatherWings at commit `e7d8cee` (December 2026). CPU is a
+percentage of one core.
 
 | | Photon Daemon | Pterodactyl Wings | Pelican Wings | FeatherWings |
 |---|---|---|---|---|
-| Language | Rust | Go | Go | Go |
-| License | AGPL-3.0 | MIT | MIT | MIT |
-| Panels | Photon Panel, Wings protocol (Pterodactyl, Pelican) | Pterodactyl | Pelican | FeatherPanel |
-| Docker servers, install, power, crash detection | ✓ | ✓ | ✓ | ✓ |
-| Console websocket with permissions and revocation | ✓ | ✓ | ✓ | ✓ |
-| File manager, uploads, download tokens, remote pull | ✓ | ✓ | ✓ | ✓ |
-| Built-in SFTP | ✓ | ✓ | ✓ | ✓ |
-| Local and S3 backups, node-to-node transfers | ✓ | ✓ | ✓ | ✓ |
-| Automatic TLS (Let's Encrypt) | ✓ | ✓ | ✓ | ✓ |
-| Pelican routes (diagnostics, install logs, kept backups, delete all backups) | ✓ | — | ✓ | ✓ |
-| Prometheus metrics, health probes | — | — | — | ✓ |
-| Bandwidth accounting, speed caps and quotas | — | — | — | ✓ |
-| Per-allocation firewall rules | — | — | — | ✓ |
-| FastDL (game assets served by nginx) | — | — | — | ✓ |
-| Private networking between servers (FeatherProxy, WireGuard) | — | — | — | ✓ |
-| Schedules run by the daemon | — | — | — | ✓ |
-| File revisions, trash, search, sharing links | — | — | — | ✓ |
-| Chunked, resumable uploads | — | — | — | ✓ |
-| Google Drive, OneDrive and Dropbox backups | — | — | — | ✓ |
-| Whole-node backups | — | — | — | ✓ |
-| Configuration API, modules, self-update | — | — | — | ✓ |
+| Binary size | **17.1 MiB** | 35.6 MiB | 41.2 MiB | 57.3 MiB |
+| Idle RSS | **16.3 MiB** | 31.1 MiB | 36.8 MiB | 61.6 MiB |
+| Idle CPU | **0.00%** | 0.03% | 0.05% | 0.35% |
+| RSS under load | **19.1 MiB** | 47.4 MiB | 57.4 MiB | 75.4 MiB |
+| CPU under load | **1.92%** | 4.51% | 3.08% | 2.70% |
 
-FeatherWings extends the protocol well beyond the other daemons; these
-extensions are not implemented in Photon Daemon yet. Photon Daemon's own focus
-is its footprint (see [Performance](#performance) and the measurements below).
+These are single runs on one machine, so take small differences with care;
+the gaps in memory are large enough to be reproducible. At idle, about 13 MiB
+of Photon's RSS are pages of the binary itself, which are shared and can be
+reclaimed by the kernel. Anonymous memory is only about 2 MiB.
 
-### Resource usage
+To reproduce, build the daemons and pass each one to the script:
 
-Photon Daemon and Pterodactyl Wings were measured with `tests/e2e/bench.py`
-under the same conditions:
-
-- **Machine:** Debian 13, Docker 26, 10 threads.
-- **Panel:** the same mock Panel for both.
-- **Workload:** 5 servers, each printing 10 console lines per second, with 2
-  websocket clients per server (about 108 messages broadcast per second).
-
-Wings was built from source, only for this measurement. Pelican Wings and
-FeatherWings have not been measured yet.
-
-| | Photon Daemon | Pterodactyl Wings | Difference |
-|---|---|---|---|
-| Binary size | 16.9 MiB | 35.6 MiB | −53% |
-| Idle RSS | 15.8 MiB | 31.1 MiB | −49% |
-| Idle CPU | 0.00% | 0.02% | |
-| RSS under load | 18.4 MiB | 44.0 MiB | −58% |
-| CPU under load | 1.97% | 3.27% | −40% |
-
-At idle, about 13 MiB of Photon's RSS are pages of the binary itself, which
-are shared and can be reclaimed by the kernel. Anonymous memory is only about
-2 MiB.
+```sh
+sudo python3 tests/e2e/bench.py --daemon photon=target/release/photon-daemon \
+    --daemon pelican=/path/to/wings
+```
 
 ## Development and tests
 
