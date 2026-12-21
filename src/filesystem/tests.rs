@@ -1311,3 +1311,187 @@ async fn denylist_enforced() {
     fs.write_file("config.yml", &b"a: 3"[..]).await.unwrap();
     assert!(!fs.is_denied("secret/key.txt"));
 }
+
+async fn denylist_through_symlinks(userspace: bool) {
+    let env = env();
+    let fs = env.fs_with(userspace, 0, &["secret.txt", "vault/"]);
+    env.write("secret.txt", "key");
+    env.write("vault/token", "token");
+    env.write("data/free.txt", "free");
+    symlink("secret.txt", env.path("link")).unwrap();
+    symlink("../secret.txt", env.path("data/nested_link")).unwrap();
+    symlink("vault", env.path("vault_link")).unwrap();
+    symlink("data/free.txt", env.path("free_link")).unwrap();
+    symlink("data", env.path("data_link")).unwrap();
+    let token_mode = mode_of(&env.path("vault/token"));
+
+    let read = OpenOptions { read: true, ..Default::default() };
+    let write = OpenOptions { write: true, ..Default::default() };
+    let read_write = OpenOptions { read: true, write: true, ..Default::default() };
+    let truncate = OpenOptions { write: true, truncate: true, ..Default::default() };
+    let create = OpenOptions { write: true, create: true, ..Default::default() };
+    let create_new = OpenOptions { write: true, create_new: true, ..Default::default() };
+
+    // Links (possibly reached through other links) to a denied file: the
+    // link names are allowed, the file they reach is not.
+    for link in ["link", "data/nested_link", "data_link/nested_link"] {
+        assert!(!fs.is_denied(link), "{link}");
+        assert!(matches!(fs.write_file(link, &b"pwned"[..]).await, Err(FsError::Denylisted)), "{link}");
+        for opts in [write, read_write, truncate, create] {
+            assert!(matches!(fs.open(link, opts), Err(FsError::Denylisted)), "{link}");
+        }
+    }
+    assert_eq!(env.read("secret.txt"), "key");
+
+    // A link to a denied directory: nothing inside it may be created,
+    // written, moved, removed or chmodded through the link.
+    assert!(matches!(fs.write_file("vault_link/token", &b"pwned"[..]).await, Err(FsError::Denylisted)));
+    assert!(matches!(fs.write_file("vault_link/new.txt", &b"x"[..]).await, Err(FsError::Denylisted)));
+    assert!(matches!(fs.write_file("vault_link/sub/new.txt", &b"x"[..]).await, Err(FsError::Denylisted)));
+    assert!(matches!(fs.open("vault_link/token", read_write), Err(FsError::Denylisted)));
+    assert!(matches!(fs.open("vault_link/new.txt", create), Err(FsError::Denylisted)));
+    assert!(matches!(fs.open("vault_link/new.txt", create_new), Err(FsError::Denylisted)));
+    assert!(matches!(fs.create_directory("sub", "vault_link").await, Err(FsError::Denylisted)));
+    assert!(matches!(fs.delete("vault_link/token").await, Err(FsError::Denylisted)));
+    assert!(matches!(fs.chmod("vault_link/token", 0o777).await, Err(FsError::Denylisted)));
+    assert!(matches!(fs.rename("vault_link/token", "stolen").await, Err(FsError::Denylisted)));
+    assert!(matches!(fs.rename("data/free.txt", "vault_link/moved.txt").await, Err(FsError::Denylisted)));
+    assert!(matches!(fs.copy("vault_link/token").await, Err(FsError::Denylisted)));
+    assert!(matches!(fs.symlink("data/free.txt", "vault_link/l"), Err(FsError::Denylisted)));
+    assert!(matches!(fs.compress("vault_link", &[]).await, Err(FsError::Denylisted)));
+    let names: Vec<_> = fs::read_dir(env.path("vault")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("token")]);
+    assert_eq!(env.read("vault/token"), "token");
+    assert_eq!(mode_of(&env.path("vault/token")), token_mode);
+    assert_eq!(env.read("data/free.txt"), "free");
+    assert!(!env.exists("stolen"));
+
+    // A link whose own name is denied stays refused, whatever its target.
+    symlink("free.txt", env.path("data/secret.txt")).unwrap();
+    assert!(matches!(fs.write_file("data/secret.txt", &b"x"[..]).await, Err(FsError::Denylisted)));
+    assert_eq!(env.read("data/free.txt"), "free");
+
+    // Reading is not restricted by the denylist, directly or through a link.
+    let (_, stat) = fs.open_read("link").await.unwrap();
+    assert_eq!(stat.size, 3);
+    let mut content = String::new();
+    fs.open("vault_link/token", read).unwrap().read_to_string(&mut content).unwrap();
+    assert_eq!(content, "token");
+
+    // Links whose name and target are both allowed keep working.
+    fs.write_file("free_link", &b"updated"[..]).await.unwrap();
+    assert_eq!(env.read("data/free.txt"), "updated");
+    assert!(fs::symlink_metadata(env.path("free_link")).unwrap().file_type().is_symlink());
+    fs.open("free_link", read_write).unwrap().write_all(b"U").unwrap();
+    assert_eq!(env.read("data/free.txt"), "Updated");
+    fs.write_file("data_link/new.txt", &b"new"[..]).await.unwrap();
+    assert_eq!(env.read("data/new.txt"), "new");
+    fs.copy("data_link/new.txt").await.unwrap();
+    fs.rename("data_link/new copy.txt", "data_link/sub/renamed.txt").await.unwrap();
+    assert_eq!(env.read("data/sub/renamed.txt"), "new");
+    fs.create_directory("made", "data_link/sub").await.unwrap();
+    assert!(env.path("data/sub/made").is_dir());
+    fs.chmod("data_link/new.txt", 0o600).await.unwrap();
+    assert_eq!(mode_of(&env.path("data/new.txt")), 0o600);
+    fs.symlink("new.txt", "data_link/alias").unwrap();
+    fs.delete("data_link/new.txt").await.unwrap();
+    assert!(!env.exists("data/new.txt"));
+    // A link to a denied file is an entry of its own: moving, chmodding
+    // (a no-op) or removing it never touches its target.
+    fs.chmod("link", 0o777).await.unwrap();
+    fs.rename("link", "moved_link").await.unwrap();
+    fs.delete("moved_link").await.unwrap();
+    assert_eq!(env.read("secret.txt"), "key");
+
+    // The daemon's own writes ignore the denylist.
+    fs.write_file_trusted("data/nested_link", &b"rewritten"[..]).await.unwrap();
+    assert_eq!(env.read("secret.txt"), "rewritten");
+}
+both_resolvers!(denylist_through_symlinks);
+
+async fn denylist_archive_symlinked_parents(userspace: bool) {
+    let env = env();
+    // Anchored: the entry names below (`out/up/config.yml`...) are allowed,
+    // only the files they would reach through `up` are denied.
+    let fs = env.fs_with(userspace, 0, &["/config.yml", "/vault/"]);
+    env.write("config.yml", "a: 1");
+    env.write("vault/token", "token");
+    env.write("data/keep.txt", "keep");
+    fs::set_permissions(env.path("vault"), fs::Permissions::from_mode(0o700)).unwrap();
+    symlink("vault", env.path("vault_link")).unwrap();
+    symlink("data", env.path("data_link")).unwrap();
+
+    let mut builder = tar::Builder::new(Vec::new());
+    // A link to the root (the parent of the extraction directory), then
+    // entries named through it.
+    tar_raw(&mut builder, "up", tar::EntryType::Symlink, b"", Some(".."), 0o777);
+    tar_file(&mut builder, "up/config.yml", b"pwned", 0o644);
+    tar_file(&mut builder, "up/vault/token", b"pwned", 0o644);
+    tar_file(&mut builder, "up/new.txt", b"pwned", 0o644);
+    tar_dir(&mut builder, "up/vault");
+    // A link to a directory that is not denied is not written through either.
+    tar_raw(&mut builder, "side", tar::EntryType::Symlink, b"", Some("../data"), 0o777);
+    tar_file(&mut builder, "side/new.txt", b"pwned", 0o644);
+    tar_file(&mut builder, "ok/file.txt", b"ok", 0o644);
+    let tar = builder.into_inner().unwrap();
+
+    let assert_untouched = || {
+        assert_eq!(env.read("config.yml"), "a: 1");
+        assert_eq!(env.read("vault/token"), "token");
+        assert_eq!(mode_of(&env.path("vault")), 0o700);
+        assert!(!env.exists("new.txt") && !env.exists("data/new.txt"));
+    };
+    env.write("out/evil.tar", &tar);
+    fs.decompress("out", "evil.tar").await.unwrap();
+    assert_untouched();
+    assert!(fs::symlink_metadata(env.path("out/up")).unwrap().file_type().is_symlink());
+    assert!(fs::symlink_metadata(env.path("out/side")).unwrap().file_type().is_symlink());
+    assert_eq!(env.read("out/ok/file.txt"), "ok");
+
+    // Trusted restores never write through a link either.
+    archive::extract_tar_gz(&fs, "restore", Cursor::new(gz(&tar))).unwrap();
+    assert_untouched();
+    assert_eq!(env.read("restore/ok/file.txt"), "ok");
+
+    // The extraction directory may be a link: entries are checked against
+    // the directory they really land in.
+    let mut builder = tar::Builder::new(Vec::new());
+    tar_file(&mut builder, "new.txt", b"new", 0o644);
+    tar_file(&mut builder, "sub/new.txt", b"new", 0o644);
+    let plain = builder.into_inner().unwrap();
+    env.write("vault/plain.tar", &plain);
+    fs.decompress("vault_link", "plain.tar").await.unwrap();
+    assert!(!env.exists("vault/new.txt") && !env.exists("vault/sub"));
+    env.write("data/plain.tar", &plain);
+    fs.decompress("data_link", "plain.tar").await.unwrap();
+    assert_eq!(env.read("data/new.txt"), "new");
+    assert_eq!(env.read("data/sub/new.txt"), "new");
+}
+both_resolvers!(denylist_archive_symlinked_parents);
+
+async fn denylist_archive_hard_links(userspace: bool) {
+    let env = env();
+    let fs = env.fs_with(userspace, 0, &["config.yml", "vault/"]);
+    env.write("config.yml", "a: 1");
+    env.write("plugins/config.yml", "b: 2");
+    env.write("vault/token", "token");
+    env.write("free.txt", "free");
+    symlink("vault", env.path("vault_link")).unwrap();
+
+    let mut builder = tar::Builder::new(Vec::new());
+    tar_raw(&mut builder, "hl", tar::EntryType::Link, b"", Some("config.yml"), 0o644);
+    tar_raw(&mut builder, "plugins/hl", tar::EntryType::Link, b"", Some("plugins/config.yml"), 0o644);
+    tar_raw(&mut builder, "token_hl", tar::EntryType::Link, b"", Some("vault_link/token"), 0o644);
+    tar_raw(&mut builder, "free_hl", tar::EntryType::Link, b"", Some("free.txt"), 0o644);
+    env.write("links.tar", builder.into_inner().unwrap());
+    fs.decompress("/", "links.tar").await.unwrap();
+    for refused in ["hl", "plugins/hl", "token_hl"] {
+        assert!(!env.exists(refused), "{refused}");
+    }
+    // A hard link to a file that is not denied is still created.
+    let ino = |rel: &str| fs::metadata(env.path(rel)).unwrap().ino();
+    assert_eq!(ino("free_hl"), ino("free.txt"));
+    assert_eq!(env.read("config.yml"), "a: 1");
+    assert_eq!(env.read("plugins/config.yml"), "b: 2");
+}
+both_resolvers!(denylist_archive_hard_links);

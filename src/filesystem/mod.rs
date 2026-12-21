@@ -23,8 +23,14 @@
 //! hot path. Changes made by the server process itself are only seen by the
 //! next walk.
 //!
-//! The denylist is matched against the requested server path, lexically: it
-//! does not see through symlinks or hard links that point at a denied file.
+//! The denylist protects files from modification by users. It is matched
+//! against the requested server path and, for every entry an operation
+//! creates, writes, renames, removes or chmods, against the path it actually
+//! reaches once symlinks are expanded (see [`Guard`]): neither a link to a
+//! denied file nor a link to a denied directory gives write access to them.
+//! Reading is not restricted (the daemon itself reads denied egg
+//! configuration files). Hard links are not seen through: the names of an
+//! inode are only matched one by one, as named by the user.
 
 pub mod archive;
 mod error;
@@ -54,7 +60,7 @@ use rustix::fs::{self as rfs, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags}
 use rustix::io::Errno;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use safe::{Lookup, Owner, Root, create_new, join, open_regular, split_parent};
+use safe::{Lookup, Owner, Root, create_new, join, open_regular, open_regular_checked, split_parent};
 use stat::{RawStat, stat_at, stat_fd};
 use walk::{Visitor, walk};
 
@@ -294,7 +300,8 @@ impl Filesystem {
         }
         let inner = Arc::clone(&self.inner);
         let target = rel.clone();
-        let (file, created) = blocking(move || inner.open_for_write(&target)).await?;
+        let guard = if check_denylist { self.inner.guard() } else { Guard::trusted() };
+        let (file, created) = blocking(move || inner.open_for_write(&target, &guard)).await?;
         let mut file = tokio::fs::File::from_std(file);
         let mut buf = vec![0u8; IO_BUFFER_SIZE];
         let mut written = 0u64;
@@ -541,19 +548,14 @@ impl Inner {
     /// Denylist check on a clean relative path (the path itself or any of
     /// its parents).
     pub(crate) fn is_denied(&self, rel: &str) -> bool {
-        if rel.is_empty() {
-            return false;
-        }
         let guard = self.denylist.read().unwrap_or_else(|e| e.into_inner());
-        let Some(list) = guard.as_ref() else { return false };
-        let path = Path::new(rel);
-        let matched = list.matched_path_or_any_parents(path, false);
-        if matched.is_ignore() {
-            return true;
-        }
-        // The type of the path is unknown here: also honour directory-only
-        // patterns (`config/`), unless the path is explicitly whitelisted.
-        !matched.is_whitelist() && list.matched(path, true).is_ignore()
+        guard.as_deref().is_some_and(|list| denied_by(list, rel))
+    }
+
+    /// Denylist enforcement for one user operation (a snapshot of the
+    /// current list).
+    pub(crate) fn guard(&self) -> Guard {
+        Guard(self.denylist.read().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     fn ensure_root(&self) -> Result<()> {
@@ -664,23 +666,29 @@ impl Inner {
     /// An existing file is opened through its path (a final symlink is
     /// followed inside the root), a missing one is created with `O_EXCL` in
     /// the parent directory. Truncation subtracts the old size from the
-    /// cached usage.
-    fn open_for_write(&self, rel: &str) -> Result<(File, bool)> {
+    /// cached usage. `guard` is checked on the file really opened or created
+    /// and on the parent directories created.
+    fn open_for_write(&self, rel: &str, guard: &Guard) -> Result<(File, bool)> {
         let root = self.open_root()?;
         let owner = Owner::from_config();
         let (parent, name) = split_parent(rel);
-        let dir = root.mkdir_all(parent, owner)?;
+        let dir = root.mkdir_all(parent, owner, guard)?;
         // Open and create race with other writers: retry a few times when the
         // entry appears or disappears between the two steps.
         for _ in 0..3 {
-            match open_regular(Lookup::Follow(&root, rel), OFlags::WRONLY) {
+            match open_regular_checked(Lookup::Follow(&root, rel), OFlags::WRONLY, |handle| {
+                guard.check_fd(&root, rel, handle)
+            }) {
                 Ok((fd, st)) => {
                     rfs::ftruncate(&fd, 0)?;
                     self.add_usage(-to_i64(stat_size(&st)));
                     owner.apply_fd(fd.as_fd());
                     return Ok((File::from(fd), false));
                 }
-                Err(FsError::NotFound) => match create_new(dir.as_fd(), name, OFlags::WRONLY, 0o644) {
+                Err(FsError::NotFound) => match guard
+                    .check_entry(&root, parent, dir.as_fd(), name)
+                    .and_then(|()| create_new(dir.as_fd(), name, OFlags::WRONLY, 0o644))
+                {
                     Ok(fd) => {
                         rfs::fchmod(&fd, Mode::from_raw_mode(0o644))?;
                         owner.apply_fd(fd.as_fd());
@@ -717,13 +725,15 @@ impl Inner {
 
     fn create_directory(&self, rel: &str) -> Result<()> {
         let root = self.open_root()?;
-        root.mkdir_all(rel, Owner::from_config()).map(drop)
+        root.mkdir_all(rel, Owner::from_config(), &self.guard()).map(drop)
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         let root = self.open_root()?;
+        let guard = self.guard();
         let (from_dir, from_name) = root.parent(from)?;
         stat_at(from_dir.as_fd(), from_name, false)?;
+        guard.check_entry(&root, split_parent(from).0, from_dir.as_fd(), from_name)?;
         if from == to {
             return Ok(());
         }
@@ -733,7 +743,8 @@ impl Inner {
             return Err(FsError::BadRequest("cannot move a directory inside itself".into()));
         }
         let (to_parent, to_name) = split_parent(to);
-        let to_dir = root.mkdir_all(to_parent, Owner::from_config())?;
+        let to_dir = root.mkdir_all(to_parent, Owner::from_config(), &guard)?;
+        guard.check_entry(&root, to_parent, to_dir.as_fd(), to_name)?;
         // Both sides are `*at` calls on resolved parents: a final symlink is
         // moved itself, never followed.
         match rfs::renameat_with(&from_dir, from_name, &to_dir, to_name, RenameFlags::NOREPLACE) {
@@ -758,10 +769,14 @@ impl Inner {
         let size = stat_size(&st);
         self.has_space_for(to_i64(size))?;
         let parent = split_parent(rel).0;
+        // Copies land next to the source entry, in a directory that may have
+        // been reached through a symlink: their real path is checked too.
+        let guard = self.guard();
+        let real_parent = if guard.is_active() { root.real_path(parent, dir.as_fd())? } else { String::new() };
         let mut created = None;
         for attempt in 0..MAX_COPY_ATTEMPTS {
             let candidate = copy_name(name, attempt);
-            if self.is_denied(&join(parent, &candidate)) {
+            if guard.denies(&join(parent, &candidate)) || guard.denies(&join(&real_parent, &candidate)) {
                 return Err(FsError::Denylisted);
             }
             match create_new(dir.as_fd(), &candidate, OFlags::WRONLY, 0o644) {
@@ -798,6 +813,7 @@ impl Inner {
         let root = self.open_root()?;
         let (dir, name) = root.parent(rel)?;
         let st = stat_at(dir.as_fd(), name, false)?;
+        self.guard().check_entry(&root, split_parent(rel).0, dir.as_fd(), name)?;
         let freed = match st.kind() {
             FileType::Directory => remove_tree(dir.as_fd(), name)?,
             kind => {
@@ -819,7 +835,9 @@ impl Inner {
             root.resolve("", OFlags::PATH | OFlags::DIRECTORY, Mode::empty())?
         } else {
             let (dir, name) = root.parent(rel)?;
-            rfs::openat(&dir, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?
+            let handle = rfs::openat(&dir, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+            self.guard().check_entry(&root, split_parent(rel).0, dir.as_fd(), name)?;
+            handle
         };
         let st = rfs::fstat(&handle)?;
         if FileType::from_raw_mode(st.st_mode) == FileType::Symlink {
@@ -870,9 +888,11 @@ impl Inner {
             return Err(FsError::IsDirectory);
         }
         let write = opts.write || opts.append;
-        if (write || opts.create || opts.create_new || opts.truncate) && self.is_denied(rel) {
+        let modifies = write || opts.create || opts.create_new || opts.truncate;
+        if modifies && self.is_denied(rel) {
             return Err(FsError::Denylisted);
         }
+        let guard = if modifies { self.guard() } else { Guard::trusted() };
         let mut access = match (opts.read, write) {
             (true, true) => OFlags::RDWR,
             (false, true) => OFlags::WRONLY,
@@ -884,6 +904,7 @@ impl Inner {
         let create = write && (opts.create || opts.create_new);
         let mode = opts.mode.unwrap_or(0o644) & 0o777;
         let root = self.open_root()?;
+        let parent = split_parent(rel).0;
         let (dir, name) = root.parent(rel)?;
         let owner = Owner::from_config();
         // Applied to newly created files only: an explicit mode bypasses the
@@ -896,11 +917,13 @@ impl Inner {
             Ok(File::from(fd))
         };
         if create && opts.create_new {
+            guard.check_entry(&root, parent, dir.as_fd(), name)?;
             return created(create_new(dir.as_fd(), name, access, mode)?);
         }
         // Same open-or-create race handling as `open_for_write`.
         for _ in 0..3 {
-            match open_regular(Lookup::Follow(&root, rel), access) {
+            match open_regular_checked(Lookup::Follow(&root, rel), access, |handle| guard.check_fd(&root, rel, handle))
+            {
                 Ok((fd, st)) => {
                     if opts.truncate && write && st.st_size > 0 {
                         rfs::ftruncate(&fd, 0)?;
@@ -908,7 +931,10 @@ impl Inner {
                     }
                     return Ok(File::from(fd));
                 }
-                Err(FsError::NotFound) if create => match create_new(dir.as_fd(), name, access, mode) {
+                Err(FsError::NotFound) if create => match guard
+                    .check_entry(&root, parent, dir.as_fd(), name)
+                    .and_then(|()| create_new(dir.as_fd(), name, access, mode))
+                {
                     Ok(fd) => return created(fd),
                     Err(FsError::Exists) => continue,
                     Err(err) => return Err(err),
@@ -975,10 +1001,81 @@ impl Inner {
         let relative = relative_path(link_dir, &absolute);
         let root = self.open_root()?;
         let (dir, _) = root.parent(link)?;
+        self.guard().check_entry(&root, link_dir, dir.as_fd(), link_name)?;
         rfs::symlinkat(relative.as_str(), &dir, link_name)?;
         Owner::from_config().apply_entry(dir.as_fd(), &cstring(link_name)?)?;
         Ok(())
     }
+}
+
+/// Egg denylist applied by one user operation to what it really reaches.
+///
+/// Public methods check the requested path lexically. That is not enough:
+/// a symlink named `free.txt` may point to a denied `config.yml`, and a link
+/// to a denied directory makes `link/file` land inside it. Operations
+/// therefore also check the real path ([`Root::real_path`]) of every entry
+/// they create, write, rename, remove or chmod, so that a change is refused
+/// when either the requested path or the path reached is denied.
+#[derive(Clone)]
+pub(crate) struct Guard(Option<Arc<Gitignore>>);
+
+impl Guard {
+    /// No check: the daemon's own writes and backup restores.
+    pub(crate) fn trusted() -> Self {
+        Self(None)
+    }
+
+    /// Whether anything can be denied. Real paths cost an extra lookup and
+    /// are only computed when this is true.
+    pub(crate) fn is_active(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Whether the clean relative path `rel` is denied.
+    pub(crate) fn denies(&self, rel: &str) -> bool {
+        self.0.as_deref().is_some_and(|list| denied_by(list, rel))
+    }
+
+    /// Fails with [`FsError::Denylisted`] when `rel` is denied.
+    pub(crate) fn check(&self, rel: &str) -> Result<()> {
+        if self.denies(rel) { Err(FsError::Denylisted) } else { Ok(()) }
+    }
+
+    /// Checks the file behind `fd`, obtained by resolving `rel` beneath
+    /// `root` (a final symlink followed).
+    pub(crate) fn check_fd(&self, root: &Root, rel: &str, fd: BorrowedFd<'_>) -> Result<()> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        self.check(&root.real_path(rel, fd)?)
+    }
+
+    /// Checks the entry `name` of directory `dir`, obtained by resolving
+    /// `dir_rel` beneath `root`. For operations acting on the entry itself
+    /// (never following it): only the directory may have been reached
+    /// through symlinks.
+    pub(crate) fn check_entry(&self, root: &Root, dir_rel: &str, dir: BorrowedFd<'_>, name: &str) -> Result<()> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        self.check(&join(&root.real_path(dir_rel, dir)?, name))
+    }
+}
+
+/// Matches a clean relative path (the path itself or any of its parents)
+/// against a compiled denylist. The root itself is never denied.
+fn denied_by(list: &Gitignore, rel: &str) -> bool {
+    if rel.is_empty() {
+        return false;
+    }
+    let path = Path::new(rel);
+    let matched = list.matched_path_or_any_parents(path, false);
+    if matched.is_ignore() {
+        return true;
+    }
+    // The type of the path is unknown here: also honour directory-only
+    // patterns (`config/`), unless the path is explicitly whitelisted.
+    !matched.is_whitelist() && list.matched(path, true).is_ignore()
 }
 
 /// Builds the [`FileStat`] of a directory entry. `rel` is the server path of

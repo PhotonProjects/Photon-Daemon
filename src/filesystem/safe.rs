@@ -20,6 +20,11 @@
 //! open), then that exact inode is re-opened with the requested access mode
 //! through `/proc/self/fd`. This guarantees that a FIFO or a device node
 //! planted in the server directory is never opened by the daemon.
+//!
+//! The userspace walker also records the components it really opens, which
+//! gives the "real path" of a file below the root with every symlink
+//! expanded ([`Root::real_path`]). The egg denylist is checked against it, so
+//! that a link to a denied file does not let users modify that file.
 
 use std::ffi::CStr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -30,7 +35,7 @@ use rustix::fs::{self as rfs, AtFlags, FileType, Gid, Mode, OFlags, ResolveFlags
 use rustix::io::Errno;
 use rustix::path::DecInt;
 
-use super::{FsError, Result};
+use super::{FsError, Guard, Result};
 
 /// Maximum number of symlinks expanded while resolving one path (same limit
 /// as the kernel).
@@ -103,19 +108,33 @@ pub(crate) fn resolve_userspace(
     flags: OFlags,
     mode: Mode,
 ) -> rustix::io::Result<OwnedFd> {
+    resolve_userspace_traced(root, rel, flags, mode).map(|(fd, _)| fd)
+}
+
+/// [`resolve_userspace`], also returning the path of the opened file
+/// relative to `root` with every symlink expanded. The path is made of the
+/// very entries that were opened one after the other, so it names the file
+/// actually reached, whatever links `rel` went through.
+fn resolve_userspace_traced(
+    root: BorrowedFd<'_>,
+    rel: &str,
+    flags: OFlags,
+    mode: Mode,
+) -> rustix::io::Result<(OwnedFd, Vec<u8>)> {
     let flags = flags | OFlags::CLOEXEC;
     let follow_last = !flags.contains(OFlags::NOFOLLOW);
     let mut pending: Vec<Vec<u8>> = Vec::new();
     push_components(&mut pending, rel.as_bytes());
-    let mut stack: Vec<OwnedFd> = Vec::new();
+    // Directories entered so far, with the name each was opened by.
+    let mut stack: Vec<(OwnedFd, Vec<u8>)> = Vec::new();
     let mut hops = 0usize;
 
     loop {
         // Every component consumed (empty path, or one ending with `..`):
         // the target is the current directory itself.
         let Some(comp) = pending.pop() else {
-            let cur = stack.last().map_or(root, |fd| fd.as_fd());
-            return rfs::openat(cur, ".", flags, mode);
+            let cur = stack.last().map_or(root, |(fd, _)| fd.as_fd());
+            return Ok((rfs::openat(cur, ".", flags, mode)?, traced_path(&stack, None)));
         };
         if comp == b".." {
             if stack.pop().is_none() {
@@ -123,7 +142,7 @@ pub(crate) fn resolve_userspace(
             }
             continue;
         }
-        let cur = stack.last().map_or(root, |fd| fd.as_fd());
+        let cur = stack.last().map_or(root, |(fd, _)| fd.as_fd());
         if pending.is_empty() {
             // Final component: opened with the caller's flags, but always
             // with `O_NOFOLLOW` so that a symlink is expanded here rather
@@ -138,7 +157,7 @@ pub(crate) fn resolve_userspace(
                         splice_symlink(&mut pending, &mut hops, target.as_bytes())?;
                         continue;
                     }
-                    return Ok(fd);
+                    return Ok((fd, traced_path(&stack, Some(comp.as_slice()))));
                 }
                 // A final symlink makes `O_NOFOLLOW` fail with ELOOP (or
                 // ENOTDIR when `O_DIRECTORY` is requested).
@@ -157,7 +176,7 @@ pub(crate) fn resolve_userspace(
                 rfs::openat(cur, comp.as_slice(), OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
             let st = rfs::fstat(&fd)?;
             match FileType::from_raw_mode(st.st_mode) {
-                FileType::Directory => stack.push(fd),
+                FileType::Directory => stack.push((fd, comp)),
                 FileType::Symlink => {
                     let target = rfs::readlinkat(&fd, c"", Vec::new())?;
                     splice_symlink(&mut pending, &mut hops, target.as_bytes())?;
@@ -166,6 +185,19 @@ pub(crate) fn resolve_userspace(
             }
         }
     }
+}
+
+/// Joins the names of the directories on the walker's stack, followed by
+/// `last` when given.
+fn traced_path(stack: &[(OwnedFd, Vec<u8>)], last: Option<&[u8]>) -> Vec<u8> {
+    let mut path = Vec::new();
+    for name in stack.iter().map(|(_, name)| name.as_slice()).chain(last) {
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(name);
+    }
+    path
 }
 
 /// Pushes the components of `path` so that `pop` yields them in order.
@@ -268,10 +300,33 @@ impl Root {
         Ok((fd, name))
     }
 
+    /// Real path of the file behind `fd`, which was obtained by resolving
+    /// `rel` beneath this root: the server path of the file actually reached,
+    /// symlinks expanded (`data/config.yml` for a `link -> data/config.yml`).
+    ///
+    /// `rel` is resolved again by the userspace walker, which knows every
+    /// entry it opens, whatever resolver produced `fd`. The answer is only
+    /// trusted if that second walk reaches the same inode: a symlink swapped
+    /// in between makes the call fail rather than vouch for a file that is
+    /// not the one about to be modified.
+    pub(crate) fn real_path(&self, rel: &str, fd: BorrowedFd<'_>) -> Result<String> {
+        let (check, path) = resolve_userspace_traced(self.fd(), rel, OFlags::PATH, Mode::empty())?;
+        let (opened, walked) = (rfs::fstat(fd)?, rfs::fstat(&check)?);
+        if opened.st_dev != walked.st_dev || opened.st_ino != walked.st_ino {
+            return Err(FsError::BadRequest("file changed while being opened".into()));
+        }
+        Ok(String::from_utf8_lossy(&path).into_owned())
+    }
+
     /// `mkdir -p` beneath the root. New directories get mode `0755` and the
     /// configured owner. Existing symlinks are followed while they stay
     /// inside the root. Returns a read-only descriptor of the directory.
-    pub(crate) fn mkdir_all(&self, rel: &str, owner: Owner) -> Result<OwnedFd> {
+    ///
+    /// Each directory about to be created is first checked against `guard`
+    /// by its real path: once a symlink has been followed, `rel` no longer
+    /// says where the new directory lands. Existing directories are only
+    /// traversed, which modifies nothing, so they are never refused.
+    pub(crate) fn mkdir_all(&self, rel: &str, owner: Owner, guard: &Guard) -> Result<OwnedFd> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY;
         match self.resolve(rel, flags, Mode::empty()) {
             Ok(fd) => return Ok(fd),
@@ -281,6 +336,10 @@ impl Root {
             Err(err) => return Err(err.into()),
         }
         let mut cur = self.resolve("", flags, Mode::empty())?;
+        // Path `cur` was resolved from, and its real path when known without
+        // a lookup (the root, or a directory created by this loop).
+        let mut cur_rel = "";
+        let mut cur_real = Some(String::new());
         // `end` tracks the byte offset of the end of `comp` in `rel`, so that
         // `prefix` is the path up to and including the current component.
         let mut end = 0;
@@ -289,6 +348,25 @@ impl Root {
             let prefix = &rel[..end];
             let is_last = end == rel.len();
             end += 1;
+            let mut real = None;
+            if guard.is_active() {
+                let parent = match cur_real.take() {
+                    Some(path) => path,
+                    None => self.real_path(cur_rel, cur.as_fd())?,
+                };
+                let path = join(&parent, comp);
+                if guard.denies(&path) {
+                    cur = match self.resolve(prefix, flags, Mode::empty()) {
+                        Ok(fd) => fd,
+                        Err(Errno::NOENT) => return Err(FsError::Denylisted),
+                        Err(Errno::NOTDIR) if is_last => return Err(FsError::Exists),
+                        Err(err) => return Err(err.into()),
+                    };
+                    cur_rel = prefix;
+                    continue;
+                }
+                real = Some(path);
+            }
             match rfs::mkdirat(&cur, comp, Mode::from_raw_mode(0o755)) {
                 Ok(()) => {
                     // `O_NOFOLLOW`: the entry could have been swapped for a
@@ -298,6 +376,7 @@ impl Root {
                     rfs::fchmod(&fd, Mode::from_raw_mode(0o755))?;
                     owner.apply_fd(fd.as_fd());
                     cur = fd;
+                    cur_real = real;
                 }
                 // Existing entry (or created concurrently): resolve it from the
                 // root so that a symlink is followed only inside the root.
@@ -310,9 +389,67 @@ impl Root {
                 }
                 Err(err) => return Err(err.into()),
             }
+            cur_rel = prefix;
         }
         Ok(cur)
     }
+}
+
+/// Approves (`Ok`) or refuses the creation of a directory, given its path.
+pub(crate) type MayCreate<'a> = &'a dyn Fn(&str) -> Result<()>;
+
+/// Opens the directory `rel` beneath `dir` without following any symlink,
+/// even one that stays inside the root: every component must be a real
+/// directory, otherwise the lookup fails (`ELOOP` or `ENOTDIR`).
+///
+/// With `create`, missing components are created like in
+/// [`Root::mkdir_all`], each after the callback approved its path (relative
+/// to `dir`). Since no link is followed, that path is exactly where the
+/// directory lands below `dir`.
+///
+/// Used for archive extraction: an archive can plant a symlink (`x -> ..`)
+/// and then name entries below it (`x/config.yml`); following such links would
+/// let it place files anywhere in the root, denied files included.
+pub(crate) fn open_dir_nofollow(
+    dir: BorrowedFd<'_>,
+    rel: &str,
+    create: Option<(Owner, MayCreate<'_>)>,
+) -> Result<OwnedFd> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur = rfs::openat(dir, ".", flags, Mode::empty())?;
+    if rel.is_empty() {
+        return Ok(cur);
+    }
+    let mut end = 0;
+    for comp in rel.split('/') {
+        // Unlike the resolvers above, nothing here stops `..` at the root:
+        // only plain names may be walked.
+        if matches!(comp, "" | "." | "..") {
+            return Err(FsError::PathResolution);
+        }
+        end += comp.len();
+        let prefix = &rel[..end];
+        end += 1;
+        cur = match (rfs::openat(&cur, comp, flags, Mode::empty()), create) {
+            (Ok(fd), _) => fd,
+            (Err(Errno::NOENT), Some((owner, may_create))) => {
+                may_create(prefix)?;
+                match rfs::mkdirat(&cur, comp, Mode::from_raw_mode(0o755)) {
+                    Ok(()) => {
+                        let fd = rfs::openat(&cur, comp, flags, Mode::empty())?;
+                        rfs::fchmod(&fd, Mode::from_raw_mode(0o755))?;
+                        owner.apply_fd(fd.as_fd());
+                        fd
+                    }
+                    // Created concurrently: opened with the same rules.
+                    Err(Errno::EXIST) => rfs::openat(&cur, comp, flags, Mode::empty())?,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            (Err(err), _) => return Err(err.into()),
+        };
+    }
+    Ok(cur)
 }
 
 /// Owner applied to every file created by the daemon.
@@ -404,6 +541,17 @@ impl Lookup<'_> {
 /// refused with [`FsError::IsDirectory`], other non regular files with
 /// [`FsError::BadRequest`]. Returns the descriptor and the `fstat` result.
 pub(crate) fn open_regular(lookup: Lookup<'_>, access: OFlags) -> Result<(OwnedFd, Stat)> {
+    open_regular_checked(lookup, access, |_| Ok(()))
+}
+
+/// [`open_regular`] running `check` on an `O_PATH` handle of the file found
+/// before opening it for real, so that a refused file is never opened with
+/// the requested access mode (in particular never for writing).
+pub(crate) fn open_regular_checked(
+    lookup: Lookup<'_>,
+    access: OFlags,
+    check: impl FnOnce(BorrowedFd<'_>) -> Result<()>,
+) -> Result<(OwnedFd, Stat)> {
     let handle = lookup.open(OFlags::PATH)?;
     let st = rfs::fstat(&handle)?;
     match FileType::from_raw_mode(st.st_mode) {
@@ -411,6 +559,7 @@ pub(crate) fn open_regular(lookup: Lookup<'_>, access: OFlags) -> Result<(OwnedF
         FileType::Directory => return Err(FsError::IsDirectory),
         _ => return Err(FsError::BadRequest("not a regular file".into())),
     }
+    check(handle.as_fd())?;
     let flags = access | OFlags::CLOEXEC | OFlags::NOCTTY;
     if let Some(proc_fd) = proc_self_fd() {
         // Opening `/proc/self/fd/<n>` follows the magic link to the inode

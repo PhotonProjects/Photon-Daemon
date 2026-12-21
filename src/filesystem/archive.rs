@@ -4,14 +4,18 @@
 //! opened with [`open_regular`] (never a device, never outside the root),
 //! trees are walked without following symlinks, and extracted entries are
 //! created with `O_CREAT | O_EXCL | O_NOFOLLOW` inside a parent directory that
-//! was resolved beneath the root. An entry replacing an existing file or
-//! symlink unlinks it first, so nothing is ever written through a symlink.
+//! was opened without following symlinks. An entry replacing an existing
+//! file or symlink unlinks it first, so nothing is ever written through a
+//! symlink.
 //!
 //! Entry names are normalised lexically and confined to the extraction
-//! directory ([`entry_path`]). Parent directories are then resolved like any
-//! other path, following symlinks that stay inside the root: an archive (or
-//! an existing link) can therefore direct entries elsewhere in the server
-//! root, but never outside of it.
+//! directory ([`entry_path`]). Directories below it are then opened with
+//! [`open_dir_nofollow`]: a symlink, whether planted by the archive itself
+//! (`x -> ..` followed by `x/config.yml`) or already present, makes the entries
+//! below it skipped. An entry therefore lands exactly at its name below the
+//! extraction directory, which is what the denylist is checked against. The
+//! extraction directory itself is chosen by the user like any other path and
+//! may be reached through a symlink inside the root; its real path is used.
 //!
 //! Quota: every byte extracted (or written to an archive created inside the
 //! server) is checked against and added to the cached usage as it goes, so a
@@ -35,10 +39,10 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags, Timespec, Timestamps};
 use rustix::io::Errno;
 
-use super::safe::{Lookup, Owner, Root, create_new, join, open_regular, split_parent};
+use super::safe::{Lookup, Owner, Root, create_new, join, open_dir_nofollow, open_regular, split_parent};
 use super::stat::{stat_at, stat_fd};
 use super::walk::{Visitor, walk};
-use super::{FileStat, Filesystem, FsError, IO_BUFFER_SIZE, Inner, Result, clean, cstring, to_i64};
+use super::{FileStat, Filesystem, FsError, Guard, IO_BUFFER_SIZE, Inner, Result, clean, cstring, to_i64};
 
 /// Longest symlink target accepted from an archive.
 const MAX_LINK_TARGET: u64 = 4096;
@@ -81,8 +85,8 @@ pub fn extract_tar_gz<R: Read>(fs: &Filesystem, dir: &str, reader: R) -> Result<
     let dir = clean(dir)?;
     let inner = &*fs.inner;
     let root = inner.open_root()?;
-    root.mkdir_all(&dir, Owner::from_config())?;
-    let mut ex = Extractor::new(inner, root, dir, false);
+    let base = root.mkdir_all(&dir, Owner::from_config(), &Guard::trusted())?;
+    let mut ex = Extractor::new(inner, &root, &dir, base, Guard::trusted())?;
     let decoder = MultiGzDecoder::new(BufReader::with_capacity(IO_BUFFER_SIZE, reader));
     extract_tar(&mut ex, decoder).map_err(invalid_archive)
 }
@@ -91,6 +95,10 @@ pub fn extract_tar_gz<R: Read>(fs: &Filesystem, dir: &str, reader: R) -> Result<
 pub(crate) fn compress(inner: &Inner, dir: &str, files: &[String]) -> Result<FileStat> {
     let root = inner.open_root()?;
     let dir_fd = root.open_dir(dir)?;
+    // `dir` may be a link to another directory: the archive's real path is
+    // checked as well.
+    let guard = inner.guard();
+    let real_dir = if guard.is_active() { root.real_path(dir, dir_fd.as_fd())? } else { String::new() };
     let stamp = Utc::now().format("%Y-%m-%dT%H%M%S%z").to_string();
     let mut created = None;
     // `O_EXCL` creation with a numbered suffix: never overwrites an entry,
@@ -98,7 +106,7 @@ pub(crate) fn compress(inner: &Inner, dir: &str, files: &[String]) -> Result<Fil
     for attempt in 0..100 {
         let name =
             if attempt == 0 { format!("archive-{stamp}.tar.gz") } else { format!("archive-{stamp}-{attempt}.tar.gz") };
-        if inner.is_denied(&join(dir, &name)) {
+        if guard.denies(&join(dir, &name)) || guard.denies(&join(&real_dir, &name)) {
             return Err(FsError::Denylisted);
         }
         match create_new(dir_fd.as_fd(), &name, OFlags::WRONLY, 0o644) {
@@ -136,7 +144,7 @@ pub(crate) fn decompress(inner: &Inner, dir: &str, file: &str) -> Result<()> {
     let root = inner.open_root()?;
     // Fail early when the destination is missing, not a directory or outside
     // the root, before reading the archive.
-    drop(root.open_dir(dir)?);
+    let base = root.open_dir(dir)?;
     let (fd, _) = open_regular(Lookup::Follow(&root, file), OFlags::RDONLY)?;
     let mut src = File::from(fd);
     // The format is sniffed from the first block (one tar header), then the
@@ -146,7 +154,7 @@ pub(crate) fn decompress(inner: &Inner, dir: &str, file: &str) -> Result<()> {
     src.seek(SeekFrom::Start(0)).map_err(FsError::from_io)?;
     let name = split_parent(file).1;
     let format = detect_format(&head[..len], name);
-    let mut ex = Extractor::new(inner, root, dir.to_owned(), true);
+    let mut ex = Extractor::new(inner, &root, dir, base, inner.guard())?;
     let buffered = || BufReader::with_capacity(IO_BUFFER_SIZE, src);
     let res = match format {
         Format::Zip => extract_zip(&mut ex, buffered()),
@@ -542,8 +550,7 @@ fn extract_stream<R: Read>(ex: &mut Extractor<'_>, mut reader: R, name: &str) ->
     if tarball {
         return extract_tar(ex, stream);
     }
-    let rel = join(&ex.base, &single_file_name(name));
-    ex.file(&rel, 0o644, None, &mut stream)
+    ex.file(&single_file_name(name), 0o644, None, &mut stream)
 }
 
 fn extract_tar<R: Read>(ex: &mut Extractor<'_>, reader: R) -> Result<()> {
@@ -632,13 +639,14 @@ fn zip_error(err: zip::result::ZipError) -> FsError {
     }
 }
 
-/// Server path of an archive entry inside `base`, or `None` when the entry
-/// name is unsafe (climbs above the extraction directory, NUL byte) or empty.
+/// Path of an archive entry relative to the extraction directory, or `None`
+/// when the entry name is unsafe (climbs above the extraction directory, NUL
+/// byte) or empty.
 ///
-/// This is the zip-slip defence: absolute names are made relative to `base`
-/// and `..` may not climb above it. Invalid UTF-8 is replaced lossily, so such
-/// names do not round-trip exactly.
-fn entry_path(base: &str, raw: &[u8]) -> Option<String> {
+/// This is the zip-slip defence: absolute names are made relative to the
+/// extraction directory and `..` may not climb above it. Invalid UTF-8 is
+/// replaced lossily, so such names do not round-trip exactly.
+fn entry_path(raw: &[u8]) -> Option<String> {
     let name = String::from_utf8_lossy(raw);
     if name.contains('\0') {
         return None;
@@ -656,26 +664,20 @@ fn entry_path(base: &str, raw: &[u8]) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
-    let mut out = String::with_capacity(base.len() + name.len() + 1);
-    out.push_str(base);
-    for part in parts {
-        if !out.is_empty() {
-            out.push('/');
-        }
-        out.push_str(part);
-    }
-    Some(out)
+    Some(parts.join("/"))
 }
 
-/// Writes archive entries inside the sandbox.
+/// Writes archive entries inside the sandbox. Entry paths (`rel`) are
+/// relative to the extraction directory.
 struct Extractor<'a> {
     inner: &'a Inner,
-    root: Root,
-    /// Clean server path of the extraction directory.
-    base: String,
+    /// Extraction directory; nothing below it is reached through a symlink.
+    base: OwnedFd,
+    /// Real server path of `base`, only computed when `guard` is active.
+    base_real: String,
     owner: Owner,
-    /// `false` for trusted restores (backups, transfers).
-    check_denylist: bool,
+    /// Inactive for trusted restores (backups, transfers).
+    guard: Guard,
     /// Copy buffer reused for every file.
     buf: Vec<u8>,
     /// Last parent directory used (archives list files directory by
@@ -684,35 +686,49 @@ struct Extractor<'a> {
 }
 
 impl<'a> Extractor<'a> {
-    fn new(inner: &'a Inner, root: Root, base: String, check_denylist: bool) -> Self {
-        Self {
+    /// `base` is the extraction directory, opened by resolving `dir` beneath
+    /// `root`.
+    fn new(inner: &'a Inner, root: &Root, dir: &str, base: OwnedFd, guard: Guard) -> Result<Self> {
+        let base_real = if guard.is_active() { root.real_path(dir, base.as_fd())? } else { String::new() };
+        Ok(Self {
             inner,
-            root,
             base,
+            base_real,
             owner: Owner::from_config(),
-            check_denylist,
+            guard,
             buf: vec![0; IO_BUFFER_SIZE],
             parent: None,
-        }
+        })
     }
 
     /// See [`entry_path`].
     fn target(&self, raw: &[u8]) -> Option<String> {
-        entry_path(&self.base, raw)
+        entry_path(raw)
     }
 
-    /// Denylist check on the entry path as named in the archive.
+    /// Denylist check on an entry. No symlink is followed below `base`, so
+    /// the entry's real path is `base_real` followed by its name.
     fn check_denied(&self, rel: &str) -> Result<()> {
-        if self.check_denylist && self.inner.is_denied(rel) { Err(FsError::Denylisted) } else { Ok(()) }
+        if !self.guard.is_active() {
+            return Ok(());
+        }
+        self.guard.check(&join(&self.base_real, rel))
     }
 
-    /// Makes sure the parent directory of `rel` exists (created beneath the
-    /// root) and is cached in `self.parent`. Returns the final component.
+    /// Opens the directory `rel`, creating what is missing, without following
+    /// symlinks. Every directory created is checked against the denylist.
+    fn mkdir(&self, rel: &str) -> Result<OwnedFd> {
+        let may_create = |sub: &str| self.check_denied(sub);
+        open_dir_nofollow(self.base.as_fd(), rel, Some((self.owner, &may_create)))
+    }
+
+    /// Makes sure the parent directory of `rel` exists and is cached in
+    /// `self.parent`. Returns the final component.
     fn prepare_parent<'r>(&mut self, rel: &'r str) -> Result<&'r str> {
         let (parent, name) = split_parent(rel);
         if !matches!(&self.parent, Some((cached, _)) if cached == parent) {
             self.parent = None;
-            let fd = self.root.mkdir_all(parent, self.owner)?;
+            let fd = self.mkdir(parent)?;
             self.parent = Some((parent.to_owned(), fd));
         }
         Ok(name)
@@ -759,10 +775,10 @@ impl<'a> Extractor<'a> {
     }
 
     /// Creates a directory entry. The archived mode is also applied when the
-    /// directory already exists.
+    /// directory already exists (never to the target of a symlink).
     fn dir(&mut self, rel: &str, mode: u32) -> Result<()> {
         self.check_denied(rel)?;
-        let fd = self.root.mkdir_all(rel, self.owner)?;
+        let fd = self.mkdir(rel)?;
         // Keep directories usable by their owner.
         rfs::fchmod(&fd, Mode::from_raw_mode((mode & 0o777) | 0o700))?;
         Ok(())
@@ -797,20 +813,26 @@ impl<'a> Extractor<'a> {
         Err(FsError::Exists)
     }
 
-    /// Creates a hard link entry to `target` (a server path already confined
-    /// to the extraction directory). Best effort: a missing target or a link
-    /// the kernel refuses is logged and skipped. No usage is added, the data
-    /// is shared; the next usage walk counts the new name.
+    /// Creates a hard link entry to `target` (an entry path, confined to the
+    /// extraction directory like entry names). Best effort: a missing target
+    /// or a link the kernel refuses is logged and skipped. No usage is added,
+    /// the data is shared; the next usage walk counts the new name.
     ///
-    /// The denylist is checked on the link name only, not on its target.
+    /// The target is checked against the denylist like the link name: the new
+    /// name shares the target's inode, so writing to it would modify a denied
+    /// target.
     fn hardlink(&mut self, rel: &str, target: &str) -> Result<()> {
         self.check_denied(rel)?;
+        self.check_denied(target)?;
         if rel == target {
             return Ok(());
         }
+        // The target's directory is opened without following symlinks, like
+        // entry parents, so that `target` is exactly the entry checked above.
         // `linkat` without `AT_SYMLINK_FOLLOW`: a symlink target is linked
         // itself, never followed.
-        let (src_dir, src_name) = self.root.parent(target)?;
+        let (src_parent, src_name) = split_parent(target);
+        let src_dir = open_dir_nofollow(self.base.as_fd(), src_parent, None)?;
         let name = self.prepare_parent(rel)?;
         let Some((_, dir)) = &self.parent else { return Err(FsError::NotFound) };
         let dir = dir.as_fd();
