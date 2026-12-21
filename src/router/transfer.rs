@@ -51,7 +51,16 @@ pub async fn post_incoming(
     let t = state.manager.transfers.register(&uuid, true).map_err(|e| ApiError::conflict(e.to_string()))?;
     tracing::info!(server = %uuid, "receiving incoming server transfer");
 
-    let result = receive(&state, &uuid, multipart, t.token().clone()).await;
+    // Processed in a task so that the cleanup below also runs when the source
+    // node goes away (axum drops the handler future on disconnect).
+    let cancel = t.token().clone();
+    tokio::spawn(async move { finish(&state, &uuid, receive(&state, &uuid, multipart, cancel).await).await })
+        .await
+        .map_err(ApiError::internal)?
+}
+
+async fn finish(state: &AppState, uuid: &str, result: anyhow::Result<Arc<Server>>) -> ApiResult<Response> {
+    let uuid = uuid.to_string();
     state.manager.transfers.remove(&uuid);
     match result {
         Ok(server) => {
@@ -97,6 +106,8 @@ async fn receive(
                 let extract = tokio::task::spawn_blocking(move || {
                     archive::extract_tar_gz(s.filesystem(), "/", ChannelReader::new(rx))
                 });
+                let mut extract = Some(extract);
+                let mut tx = Some(tx);
                 let mut hasher = Sha256::new();
                 let mut received: u64 = 0;
                 loop {
@@ -107,12 +118,22 @@ async fn receive(
                     let Some(chunk) = chunk else { break };
                     hasher.update(&chunk);
                     received += chunk.len() as u64;
-                    if tx.send(chunk).await.is_err() {
-                        break;
+                    if let Some(sink) = &tx
+                        && sink.send(chunk).await.is_err()
+                    {
+                        // The extractor stopped reading: fail now if it failed,
+                        // otherwise the archive ended before the upload did and
+                        // the trailing bytes still count in the checksum.
+                        tx = None;
+                        if let Some(handle) = extract.take() {
+                            handle.await??;
+                        }
                     }
                 }
                 drop(tx);
-                extract.await??;
+                if let Some(handle) = extract.take() {
+                    handle.await??;
+                }
                 computed = Some(hex::encode(hasher.finalize()));
                 tracing::debug!(server = %uuid, bytes = received, "transfer archive received");
             }
