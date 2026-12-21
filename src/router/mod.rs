@@ -285,9 +285,9 @@ pub async fn serve(state: AppState, shutdown: CancellationToken) -> Result<()> {
 /// Reloads the TLS certificate when the files change (e.g. certbot renewal).
 ///
 /// The modification times of both files are polled every hour, so a renewed
-/// certificate (certbot or `--auto-tls`) is served within an hour. `last` is
-/// updated even when the reload fails: a failed reload is only retried after
-/// the files change again. The task is detached and ends with the runtime.
+/// certificate (certbot or `--auto-tls`) is served within an hour. A failed
+/// reload is retried at the next check. The task is detached and ends with the
+/// runtime.
 fn spawn_certificate_reload(tls: axum_server::tls_rustls::RustlsConfig, cert: String, key: String) {
     tokio::spawn(async move {
         let mtime = |p: &str| std::fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -298,11 +298,15 @@ fn spawn_certificate_reload(tls: axum_server::tls_rustls::RustlsConfig, cert: St
             tick.tick().await;
             let now = (mtime(&cert), mtime(&key));
             if now != last {
+                // On failure (e.g. the key was replaced but not the certificate yet), `last` is
+                // kept so that the next check tries again.
                 match tls.reload_from_pem_file(&cert, &key).await {
-                    Ok(()) => tracing::info!("reloaded TLS certificate"),
-                    Err(e) => tracing::warn!(error = %e, "unable to reload TLS certificate"),
+                    Ok(()) => {
+                        tracing::info!("reloaded TLS certificate");
+                        last = now;
+                    }
+                    Err(e) => tracing::warn!(error = %e, "unable to reload TLS certificate, retrying in an hour"),
                 }
-                last = now;
             }
         }
     });

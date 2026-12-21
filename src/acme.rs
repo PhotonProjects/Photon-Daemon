@@ -221,7 +221,9 @@ async fn load_or_create_account(opts: &Options, dir: &Path, http: ReqwestClient)
 /// Serves HTTP-01 challenge responses until `stop` is cancelled.
 ///
 /// The port is bound before returning, so a conflict fails the order at once.
-/// It listens on IPv4 only (`0.0.0.0`).
+/// It listens on `[::]`, which also accepts IPv4 on Linux (unless
+/// `net.ipv6.bindv6only` is set), and falls back to `0.0.0.0` on hosts without
+/// IPv6: Let's Encrypt validates over IPv6 when the name has an AAAA record.
 async fn spawn_challenge_listener(
     port: u16,
     tokens: Arc<Mutex<HashMap<String, String>>>,
@@ -237,9 +239,12 @@ async fn spawn_challenge_listener(
         }
     }
     let app = axum::Router::new().route("/.well-known/acme-challenge/{token}", get(answer)).with_state(tokens);
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
-        .await
-        .with_context(|| format!("unable to listen on port {port} for the ACME HTTP-01 challenge"))?;
+    let listener = match tokio::net::TcpListener::bind(("::", port)).await {
+        Ok(l) => l,
+        Err(_) => tokio::net::TcpListener::bind(("0.0.0.0", port))
+            .await
+            .with_context(|| format!("unable to listen on port {port} for the ACME HTTP-01 challenge"))?,
+    };
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).with_graceful_shutdown(async move { stop.cancelled().await }).await;
     });
