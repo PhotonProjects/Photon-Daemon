@@ -1,0 +1,246 @@
+//! Console output processing: line splitting, throttling and startup detection.
+
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use bollard::container::LogOutput;
+use futures_util::{Stream, StreamExt};
+use regex::Regex;
+
+use super::Server;
+use super::config::ProcessConfiguration;
+use crate::config::{self, ConsoleThrottles};
+use crate::environment::ProcessState;
+
+/// Longest line forwarded as a single message.
+const MAX_LINE: usize = 32 * 1024;
+/// Delay after which an incomplete line (prompts, progress bars) is flushed.
+const PARTIAL_FLUSH: Duration = Duration::from_millis(80);
+
+enum Matcher {
+    Literal(String),
+    Regex(Regex),
+}
+
+impl Matcher {
+    fn matches(&self, line: &str) -> bool {
+        match self {
+            Matcher::Literal(s) => line.contains(s.as_str()),
+            Matcher::Regex(r) => r.is_match(line),
+        }
+    }
+}
+
+fn compile(process: &ProcessConfiguration) -> Vec<Matcher> {
+    process
+        .startup
+        .done
+        .iter()
+        .filter_map(|d| match d.strip_prefix("regex:") {
+            Some(pattern) => match Regex::new(pattern) {
+                Ok(r) => Some(Matcher::Regex(r)),
+                Err(e) => {
+                    tracing::warn!(pattern, error = %e, "invalid startup detection regex");
+                    None
+                }
+            },
+            None => Some(Matcher::Literal(d.clone())),
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct Throttle {
+    window_start: Option<Instant>,
+    count: u64,
+    warned: bool,
+}
+
+enum Decision {
+    Allow,
+    Drop,
+    DropAndWarn,
+}
+
+impl Throttle {
+    fn check(&mut self, cfg: &ConsoleThrottles) -> Decision {
+        let now = Instant::now();
+        let window = Duration::from_millis(cfg.line_reset_interval.max(1));
+        match self.window_start {
+            Some(start) if now.duration_since(start) < window => {}
+            _ => {
+                self.window_start = Some(now);
+                self.count = 0;
+                self.warned = false;
+            }
+        }
+        self.count += 1;
+        if self.count <= cfg.lines.max(1) {
+            Decision::Allow
+        } else if !self.warned {
+            self.warned = true;
+            Decision::DropAndWarn
+        } else {
+            Decision::Drop
+        }
+    }
+}
+
+/// Per-server console state.
+pub struct ConsoleState {
+    matchers: RwLock<Arc<Vec<Matcher>>>,
+    strip_ansi: RwLock<bool>,
+    throttle: Mutex<Throttle>,
+}
+
+impl ConsoleState {
+    pub fn new(process: &ProcessConfiguration) -> Self {
+        Self {
+            matchers: RwLock::new(Arc::new(compile(process))),
+            strip_ansi: RwLock::new(process.startup.strip_ansi),
+            throttle: Mutex::new(Throttle::default()),
+        }
+    }
+
+    pub fn update(&self, process: &ProcessConfiguration) {
+        *self.matchers.write().expect("matcher lock poisoned") = Arc::new(compile(process));
+        *self.strip_ansi.write().expect("strip lock poisoned") = process.startup.strip_ansi;
+    }
+
+    fn is_done(&self, line: &str) -> bool {
+        let matchers = self.matchers.read().expect("matcher lock poisoned").clone();
+        if matchers.is_empty() {
+            return false;
+        }
+        let line = if *self.strip_ansi.read().expect("strip lock poisoned") {
+            crate::utils::strip_ansi(line)
+        } else {
+            std::borrow::Cow::Borrowed(line)
+        };
+        matchers.iter().any(|m| m.matches(&line))
+    }
+}
+
+impl Server {
+    /// Handles a single console line produced by the server process.
+    pub(super) fn on_console_line(&self, line: &str) {
+        let cfg = config::get();
+        if cfg.throttles.enabled {
+            let decision = self.console.throttle.lock().expect("throttle lock poisoned").check(&cfg.throttles);
+            match decision {
+                Decision::Allow => {}
+                Decision::Drop => return,
+                Decision::DropAndWarn => {
+                    self.events.daemon_message("Server is outputting console data too quickly -- throttling...");
+                    return;
+                }
+            }
+        }
+        if self.state() == ProcessState::Starting && self.console.is_done(line) {
+            tracing::debug!(server = %self.uuid, "detected server startup completion");
+            self.set_state(ProcessState::Running);
+        }
+        if self.events.has_subscribers() {
+            self.events.console(line);
+        }
+    }
+}
+
+/// Reads a Docker output stream and calls `on_line` for every complete line.
+/// Incomplete lines are flushed after a short delay so that prompts show up.
+pub async fn read_lines<F>(
+    mut output: Pin<Box<dyn Stream<Item = Result<LogOutput, bollard::errors::Error>> + Send>>,
+    mut on_line: F,
+) where
+    F: FnMut(&str),
+{
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let emit = |bytes: &[u8], on_line: &mut F| {
+        let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        let s = String::from_utf8_lossy(bytes);
+        on_line(&s);
+    };
+    loop {
+        let next = if buf.is_empty() {
+            output.next().await
+        } else {
+            match tokio::time::timeout(PARTIAL_FLUSH, output.next()).await {
+                Ok(n) => n,
+                Err(_) => {
+                    emit(&buf, &mut on_line);
+                    buf.clear();
+                    continue;
+                }
+            }
+        };
+        match next {
+            Some(Ok(chunk)) => {
+                buf.extend_from_slice(chunk.as_ref());
+                let mut start = 0;
+                while let Some(pos) = buf[start..].iter().position(|b| *b == b'\n') {
+                    emit(&buf[start..start + pos], &mut on_line);
+                    start += pos + 1;
+                }
+                if start > 0 {
+                    buf.drain(..start);
+                }
+                while buf.len() > MAX_LINE {
+                    let rest = buf.split_off(MAX_LINE);
+                    emit(&buf, &mut on_line);
+                    buf = rest;
+                }
+            }
+            Some(Err(e)) => {
+                tracing::debug!(error = %e, "container output stream error");
+                break;
+            }
+            None => break,
+        }
+    }
+    if !buf.is_empty() {
+        emit(&buf, &mut on_line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    #[test]
+    fn throttle_window() {
+        let cfg = ConsoleThrottles { enabled: true, lines: 3, line_reset_interval: 10_000 };
+        let mut t = Throttle::default();
+        assert!(matches!(t.check(&cfg), Decision::Allow));
+        assert!(matches!(t.check(&cfg), Decision::Allow));
+        assert!(matches!(t.check(&cfg), Decision::Allow));
+        assert!(matches!(t.check(&cfg), Decision::DropAndWarn));
+        assert!(matches!(t.check(&cfg), Decision::Drop));
+    }
+
+    #[test]
+    fn done_matchers() {
+        let p: ProcessConfiguration = serde_json::from_value(serde_json::json!({
+            "startup": { "done": [")! For help, type ", "regex:^Server started on port \\d+$"] }
+        }))
+        .unwrap();
+        let c = ConsoleState::new(&p);
+        assert!(c.is_done("[12:00:00 INFO]: Done (3.1s)! For help, type \"help\""));
+        assert!(c.is_done("Server started on port 25565"));
+        assert!(!c.is_done("Loading world"));
+    }
+
+    #[tokio::test]
+    async fn splits_lines_across_chunks() {
+        let chunks: Vec<Result<LogOutput, bollard::errors::Error>> = vec![
+            Ok(LogOutput::Console { message: Bytes::from_static(b"hello wor") }),
+            Ok(LogOutput::Console { message: Bytes::from_static(b"ld\r\nsecond\nthi") }),
+            Ok(LogOutput::Console { message: Bytes::from_static(b"rd") }),
+        ];
+        let stream = futures_util::stream::iter(chunks);
+        let mut lines = Vec::new();
+        read_lines(Box::pin(stream), |l| lines.push(l.to_string())).await;
+        assert_eq!(lines, vec!["hello world", "second", "third"]);
+    }
+}

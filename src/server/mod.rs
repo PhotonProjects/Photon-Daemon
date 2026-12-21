@@ -1,0 +1,368 @@
+//! Game servers managed by the daemon.
+
+pub mod backup;
+pub mod config;
+mod configfiles;
+mod console;
+pub mod download;
+pub mod install;
+pub mod manager;
+pub mod power;
+pub mod transfer;
+
+pub use manager::Manager;
+pub use power::{PowerAction, PowerError};
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+use tokio::io::AsyncWrite;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::environment::ProcessState;
+use crate::environment::stats::ResourceUsage;
+use crate::events::{Bus, Event};
+use crate::filesystem::Filesystem;
+use crate::remote::{self, RawServerData};
+use crate::{config as daemon_config, events};
+
+use self::config::{ProcessConfiguration, ServerConfiguration};
+use self::console::ConsoleState;
+
+type Stdin = Pin<Box<dyn AsyncWrite + Send>>;
+
+#[derive(Default)]
+struct Tasks {
+    attach: Option<JoinHandle<()>>,
+    stats: Option<JoinHandle<()>>,
+}
+
+impl Tasks {
+    fn abort_stats(&mut self) {
+        if let Some(h) = self.stats.take() {
+            h.abort();
+        }
+    }
+}
+
+pub struct Server {
+    uuid: String,
+    cfg: RwLock<Arc<ServerConfiguration>>,
+    process: RwLock<Arc<ProcessConfiguration>>,
+    fs: Filesystem,
+    events: Bus,
+    state: watch::Sender<ProcessState>,
+    resources: Mutex<ResourceUsage>,
+    /// Serialises start/stop/restart actions.
+    power_lock: tokio::sync::Mutex<()>,
+    stdin: tokio::sync::Mutex<Option<Stdin>>,
+    installing: AtomicBool,
+    transferring: AtomicBool,
+    restoring: AtomicBool,
+    /// Set when the daemon asked the process to stop, so that its exit is not
+    /// treated as a crash.
+    stop_requested: AtomicBool,
+    last_crash: Mutex<Option<Instant>>,
+    started_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    console: ConsoleState,
+    tasks: Mutex<Tasks>,
+    /// Websocket token identifiers revoked by the Panel.
+    denied_jtis: Mutex<HashMap<String, i64>>,
+    client: Option<remote::Client>,
+    states_notify: Arc<Notify>,
+    /// Cancelled when the server is deleted from the node.
+    ctx: CancellationToken,
+}
+
+/// Server representation returned by the API.
+#[derive(Serialize)]
+pub struct ApiView {
+    pub state: ProcessState,
+    pub is_suspended: bool,
+    pub utilization: ResourceUsage,
+    pub configuration: Arc<ServerConfiguration>,
+}
+
+impl Server {
+    /// Builds a server from the data returned by the Panel.
+    pub fn new(raw: RawServerData, client: remote::Client, states_notify: Arc<Notify>) -> Result<Arc<Server>> {
+        let (cfg, process) = decode(&raw)?;
+        let root = Path::new(&daemon_config::get().system.data).join(&cfg.uuid);
+        let fs = Filesystem::new(root, cfg.build.disk_bytes(), &cfg.egg.file_denylist);
+        let console = ConsoleState::new(&process);
+        Ok(Arc::new(Server {
+            uuid: cfg.uuid.clone(),
+            cfg: RwLock::new(Arc::new(cfg)),
+            process: RwLock::new(Arc::new(process)),
+            fs,
+            events: Bus::new(),
+            state: watch::channel(ProcessState::Offline).0,
+            resources: Mutex::new(ResourceUsage::default()),
+            power_lock: tokio::sync::Mutex::new(()),
+            stdin: tokio::sync::Mutex::new(None),
+            installing: AtomicBool::new(false),
+            transferring: AtomicBool::new(false),
+            restoring: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
+            last_crash: Mutex::new(None),
+            started_at: Mutex::new(None),
+            console,
+            tasks: Mutex::new(Tasks::default()),
+            denied_jtis: Mutex::new(HashMap::new()),
+            client: Some(client),
+            states_notify,
+            ctx: CancellationToken::new(),
+        }))
+    }
+
+    /// Minimal instance used by unit/integration tests of other modules.
+    #[allow(dead_code)]
+    pub fn test_instance(uuid: &str, root: PathBuf) -> Arc<Server> {
+        let cfg = ServerConfiguration { uuid: uuid.to_string(), ..Default::default() };
+        let process = ProcessConfiguration::default();
+        Arc::new(Server {
+            uuid: uuid.to_string(),
+            console: ConsoleState::new(&process),
+            cfg: RwLock::new(Arc::new(cfg)),
+            process: RwLock::new(Arc::new(process)),
+            fs: Filesystem::new(root, 0, &[]),
+            events: Bus::new(),
+            state: watch::channel(ProcessState::Offline).0,
+            resources: Mutex::new(ResourceUsage::default()),
+            power_lock: tokio::sync::Mutex::new(()),
+            stdin: tokio::sync::Mutex::new(None),
+            installing: AtomicBool::new(false),
+            transferring: AtomicBool::new(false),
+            restoring: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
+            last_crash: Mutex::new(None),
+            started_at: Mutex::new(None),
+            tasks: Mutex::new(Tasks::default()),
+            denied_jtis: Mutex::new(HashMap::new()),
+            client: None,
+            states_notify: Arc::new(Notify::new()),
+            ctx: CancellationToken::new(),
+        })
+    }
+
+    pub fn uuid(&self) -> &str {
+        &self.uuid
+    }
+
+    /// First segment of the UUID, used in logs and SFTP usernames.
+    pub fn short_id(&self) -> &str {
+        self.uuid.split('-').next().unwrap_or(&self.uuid)
+    }
+
+    pub fn config(&self) -> Arc<ServerConfiguration> {
+        self.cfg.read().expect("server config lock poisoned").clone()
+    }
+
+    pub fn process_config(&self) -> Arc<ProcessConfiguration> {
+        self.process.read().expect("process config lock poisoned").clone()
+    }
+
+    pub fn filesystem(&self) -> &Filesystem {
+        &self.fs
+    }
+
+    pub fn events(&self) -> &Bus {
+        &self.events
+    }
+
+    pub fn context(&self) -> &CancellationToken {
+        &self.ctx
+    }
+
+    pub(crate) fn client(&self) -> Result<&remote::Client> {
+        self.client.as_ref().context("server has no panel client")
+    }
+
+    pub fn state(&self) -> ProcessState {
+        *self.state.borrow()
+    }
+
+    pub fn subscribe_state(&self) -> watch::Receiver<ProcessState> {
+        self.state.subscribe()
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.config().suspended
+    }
+
+    pub fn is_installing(&self) -> bool {
+        self.installing.load(Ordering::Acquire)
+    }
+
+    pub fn is_transferring(&self) -> bool {
+        self.transferring.load(Ordering::Acquire)
+    }
+
+    pub fn set_transferring(&self, v: bool) {
+        self.transferring.store(v, Ordering::Release);
+    }
+
+    pub fn is_restoring(&self) -> bool {
+        self.restoring.load(Ordering::Acquire)
+    }
+
+    pub fn set_restoring(&self, v: bool) {
+        self.restoring.store(v, Ordering::Release);
+    }
+
+    /// Describes why the server cannot be manipulated right now, if any.
+    pub fn busy_reason(&self) -> Option<&'static str> {
+        if self.is_installing() {
+            Some("the server is currently being installed")
+        } else if self.is_transferring() {
+            Some("the server is currently being transferred")
+        } else if self.is_restoring() {
+            Some("a backup is currently being restored")
+        } else {
+            None
+        }
+    }
+
+    /// Updates the process state, notifying websockets and persisting it.
+    pub fn set_state(&self, next: ProcessState) {
+        let changed = self.state.send_if_modified(|cur| {
+            if *cur == next {
+                return false;
+            }
+            *cur = next;
+            true
+        });
+        if !changed {
+            return;
+        }
+        tracing::debug!(server = %self.uuid, state = %next, "server state changed");
+        {
+            let mut r = self.resources.lock().expect("resources lock poisoned");
+            r.state = next;
+            if next == ProcessState::Offline {
+                r.memory_bytes = 0;
+                r.cpu_absolute = 0.0;
+                r.uptime = 0;
+                r.network = Default::default();
+            }
+        }
+        self.events.publish(Event::Status(next));
+        self.states_notify.notify_one();
+    }
+
+    /// Snapshot of the resource usage.
+    pub fn resources(&self) -> ResourceUsage {
+        let mut r = self.resources.lock().expect("resources lock poisoned").clone();
+        r.state = self.state();
+        r.disk_bytes = self.fs.cached_usage();
+        if r.memory_limit_bytes == 0 {
+            r.memory_limit_bytes = self.config().build.bounded_memory_bytes().max(0) as u64;
+        }
+        if let Some(started) = *self.started_at.lock().expect("started_at lock poisoned")
+            && (r.state.is_active() || r.state == ProcessState::Stopping)
+        {
+            r.uptime = (chrono::Utc::now() - started).num_milliseconds().max(0);
+        }
+        r
+    }
+
+    pub fn api_view(&self) -> ApiView {
+        ApiView {
+            state: self.state(),
+            is_suspended: self.is_suspended(),
+            utilization: self.resources(),
+            configuration: self.config(),
+        }
+    }
+
+    /// Replaces the configuration with data coming from the Panel.
+    pub fn update_configuration(&self, raw: &RawServerData) -> Result<()> {
+        let (cfg, process) = decode(raw)?;
+        self.fs.set_disk_limit(cfg.build.disk_bytes());
+        self.fs.set_denylist(&cfg.egg.file_denylist);
+        self.console.update(&process);
+        *self.cfg.write().expect("server config lock poisoned") = Arc::new(cfg);
+        *self.process.write().expect("process config lock poisoned") = Arc::new(process);
+        Ok(())
+    }
+
+    /// Fetches the latest configuration from the Panel and applies it,
+    /// including live resource limit updates of a running container.
+    pub async fn sync(self: &Arc<Self>) -> Result<()> {
+        let raw = self
+            .client()?
+            .get_server_configuration(&self.uuid)
+            .await
+            .context("unable to sync server configuration with the panel")?;
+        let was_suspended = self.is_suspended();
+        self.update_configuration(&raw)?;
+        if self.is_suspended() && !was_suspended {
+            events::revoke(events::Revocation { user: None, servers: vec![self.uuid.clone()] });
+            if self.state() != ProcessState::Offline {
+                tracing::info!(server = %self.uuid, "server has been suspended, stopping it");
+                let me = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = me.clone().power_action_boxed(PowerAction::Stop, None).await {
+                        tracing::warn!(server = %me.uuid, error = %e, "unable to stop suspended server");
+                    }
+                });
+            }
+        }
+        if self.state().is_active()
+            && let Err(e) = self.update_container_limits().await
+        {
+            tracing::warn!(server = %self.uuid, error = %e, "unable to apply new resource limits to the running container");
+        }
+        Ok(())
+    }
+
+    /// Records the identifiers of websocket tokens the Panel revoked.
+    pub fn deny_jtis(&self, jtis: &[String]) {
+        let now = chrono::Utc::now().timestamp();
+        let mut d = self.denied_jtis.lock().expect("jti lock poisoned");
+        d.retain(|_, at| now - *at < 3600);
+        for j in jtis {
+            d.insert(j.clone(), now);
+        }
+    }
+
+    pub fn is_jti_denied(&self, jti: &str) -> bool {
+        self.denied_jtis.lock().expect("jti lock poisoned").contains_key(jti)
+    }
+
+    /// Path of the installation log of this server.
+    pub fn install_log_path(&self) -> PathBuf {
+        daemon_config::get().install_log_directory().join(format!("{}.log", self.uuid))
+    }
+
+    /// Name of the Docker container of the installer.
+    pub fn installer_container_name(&self) -> String {
+        format!("{}_installer", self.uuid)
+    }
+}
+
+fn decode(raw: &RawServerData) -> Result<(ServerConfiguration, ProcessConfiguration)> {
+    let mut cfg: ServerConfiguration =
+        serde_json::from_value(raw.settings.clone()).context("invalid server settings received from the panel")?;
+    if cfg.uuid.is_empty() {
+        cfg.uuid = raw.uuid.clone();
+    }
+    if cfg.uuid.is_empty() || uuid::Uuid::parse_str(&cfg.uuid).is_err() {
+        anyhow::bail!("server definition has an invalid uuid {:?}", cfg.uuid);
+    }
+    let process: ProcessConfiguration = if raw.process_configuration.is_null() {
+        ProcessConfiguration::default()
+    } else {
+        serde_json::from_value(raw.process_configuration.clone())
+            .context("invalid process configuration received from the panel")?
+    };
+    Ok((cfg, process))
+}
