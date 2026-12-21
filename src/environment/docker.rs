@@ -162,29 +162,51 @@ pub async fn ensure_outgoing_ip_network(ip: &str) -> Result<String> {
     Ok(name)
 }
 
-/// Splits `image` into (repository, tag). A digest suffix (`@sha256:...`) is discarded and a
-/// missing tag defaults to `latest`.
+/// Splits `image` into (repository, reference) for the pull API. The reference is the digest
+/// when the image is pinned (`repo@sha256:...`, the engine accepts a digest in place of a tag),
+/// otherwise the tag, `latest` when missing.
 fn split_image(image: &str) -> (&str, &str) {
-    // A ':' after the last '/' is a tag separator, otherwise it is a port.
-    let image = image.split('@').next().unwrap_or(image);
-    match image.rfind(':') {
-        Some(i) if !image[i..].contains('/') => (&image[..i], &image[i + 1..]),
-        _ => (image, "latest"),
+    let (name, digest) = match image.split_once('@') {
+        Some((name, digest)) => (name, Some(digest)),
+        None => (image, None),
+    };
+    // A ':' after the last '/' is a tag separator, otherwise it is a registry port.
+    let (repo, tag) = match name.rfind(':') {
+        Some(i) if !name[i..].contains('/') => (&name[..i], &name[i + 1..]),
+        _ => (name, "latest"),
+    };
+    (repo, digest.unwrap_or(tag))
+}
+
+/// Returns true when the credentials configured for `registry` apply to `image`. The match
+/// stops at a path boundary, so `ghcr.io` credentials are not sent to `ghcr.io.evil.example`.
+/// Keys may also name a namespace or repository (`ghcr.io/org`).
+fn registry_matches(registry: &str, image: &str) -> bool {
+    let registry = registry.trim_end_matches('/');
+    match image.strip_prefix(registry) {
+        _ if registry.is_empty() => false,
+        Some(rest) => {
+            rest.is_empty() || rest.starts_with('/') || (registry.contains('/') && rest.starts_with([':', '@']))
+        }
+        None => false,
     }
 }
 
-/// Finds registry credentials matching the image.
-///
-/// A registry matches when its configured host is a plain string prefix of the image
-/// reference. When several hosts match, the one used depends on map iteration order.
+/// Finds registry credentials matching the image. When several configured keys match, the
+/// most specific (longest) one wins.
 fn credentials_for(image: &str) -> Option<DockerCredentials> {
     let cfg = config::get();
-    cfg.docker.registries.iter().find(|(host, _)| image.starts_with(host.as_str())).map(|(host, r)| DockerCredentials {
-        username: Some(r.username.clone()),
-        password: Some(r.password.clone()),
-        serveraddress: Some(host.clone()),
-        ..Default::default()
-    })
+    cfg.docker
+        .registries
+        .iter()
+        .filter(|(registry, _)| registry_matches(registry, image))
+        .max_by_key(|(registry, _)| registry.len())
+        .map(|(registry, r)| DockerCredentials {
+            username: Some(r.username.clone()),
+            password: Some(r.password.clone()),
+            serveraddress: Some(registry.clone()),
+            ..Default::default()
+        })
 }
 
 /// Returns true when the image exists locally.
@@ -201,7 +223,7 @@ pub async fn pull_image(image: &str, mut progress: impl FnMut(&str)) -> Result<(
         bail!("no docker image configured for this server");
     }
     // Images with the special "~" prefix are local only: never pulled, they must already
-    // exist. A digest is not treated specially: `split_image` drops it and the tag is pulled.
+    // exist.
     if let Some(local) = image.strip_prefix('~') {
         if image_exists(local).await {
             return Ok(());
@@ -274,7 +296,7 @@ pub async fn container_logs(name: &str, tail: u32) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_image;
+    use super::{registry_matches, split_image};
 
     #[test]
     fn image_splitting() {
@@ -282,5 +304,18 @@ mod tests {
         assert_eq!(split_image("alpine"), ("alpine", "latest"));
         assert_eq!(split_image("registry:5000/img"), ("registry:5000/img", "latest"));
         assert_eq!(split_image("registry:5000/img:1.0"), ("registry:5000/img", "1.0"));
+        assert_eq!(split_image("alpine@sha256:abcd"), ("alpine", "sha256:abcd"));
+        assert_eq!(split_image("registry:5000/img:1.0@sha256:abcd"), ("registry:5000/img", "sha256:abcd"));
+    }
+
+    #[test]
+    fn registries() {
+        assert!(registry_matches("ghcr.io", "ghcr.io/photon/yolks:java_21"));
+        assert!(registry_matches("ghcr.io/", "ghcr.io/photon/yolks"));
+        assert!(!registry_matches("ghcr.io", "ghcr.io.evil.example/photon/yolks"));
+        assert!(!registry_matches("registry", "registry:5000/img"));
+        assert!(registry_matches("ghcr.io/photon/yolks", "ghcr.io/photon/yolks:java_21"));
+        assert!(!registry_matches("ghcr.io/photon", "ghcr.io/photonic/img"));
+        assert!(!registry_matches("", "alpine"));
     }
 }
