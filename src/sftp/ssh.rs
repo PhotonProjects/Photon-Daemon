@@ -207,11 +207,30 @@ impl SshHandler {
     fn refuse(&mut self, channel: ChannelId, session: &mut Session, what: &str) -> Result<(), russh::Error> {
         tracing::debug!(ip = %self.ip, request = what, "refused sftp channel request");
         session.channel_failure(channel)?;
+        self.count_refusal(channel);
+        Ok(())
+    }
+
+    /// Counts a refused request; past `MAX_REFUSED_REQUESTS` the channel is
+    /// dropped, so that queued requests no longer pile up in it.
+    fn count_refusal(&mut self, channel: ChannelId) {
         if let Some(c) = self.channels.get_mut(&channel) {
             c.refused += 1;
             if c.refused > MAX_REFUSED_REQUESTS {
                 c.channel = None;
             }
+        }
+    }
+
+    /// Data on a session channel that did not start the SFTP subsystem has no
+    /// reader: russh would queue it in the channel until its buffer is full and
+    /// then block the whole connection. Such a channel is dropped and closed.
+    fn drop_unread_channel(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), russh::Error> {
+        if let Some(c) = self.channels.get_mut(&channel)
+            && c.channel.take().is_some()
+        {
+            tracing::debug!(ip = %self.ip, "data on a session channel without subsystem, closing it");
+            session.close(channel)?;
         }
         Ok(())
     }
@@ -380,11 +399,8 @@ impl russh::server::Handler for SshHandler {
     }
 
     async fn agent_request(&mut self, channel: ChannelId, _session: &mut Session) -> Result<bool, Self::Error> {
-        // russh replies with a failure when `false` is returned. The request
-        // is counted, but unlike `refuse` the channel is never dropped here.
-        if let Some(c) = self.channels.get_mut(&channel) {
-            c.refused += 1;
-        }
+        // russh replies with a failure when `false` is returned.
+        self.count_refusal(channel);
         Ok(false)
     }
 
@@ -396,13 +412,25 @@ impl russh::server::Handler for SshHandler {
     ) -> Result<(), Self::Error> {
         // Signals expect no reply: they are ignored, but count towards the
         // refusal limit like other requests.
-        if let Some(c) = self.channels.get_mut(&channel) {
-            c.refused += 1;
-            if c.refused > MAX_REFUSED_REQUESTS {
-                c.channel = None;
-            }
-        }
+        self.count_refusal(channel);
         Ok(())
+    }
+
+    // Once the SFTP subsystem runs, its data goes to the stream it owns and the
+    // map entry no longer holds the channel, so these only act on channels
+    // without a subsystem.
+    async fn data(&mut self, channel: ChannelId, _data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+        self.drop_unread_channel(channel, session)
+    }
+
+    async fn extended_data(
+        &mut self,
+        channel: ChannelId,
+        _code: u32,
+        _data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.drop_unread_channel(channel, session)
     }
 
     // Port forwarding (tcpip-forward, streamlocal-forward, direct-tcpip...)

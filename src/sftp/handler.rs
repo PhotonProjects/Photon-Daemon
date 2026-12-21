@@ -557,10 +557,8 @@ impl russh_sftp::server::Handler for SftpHandler {
                     tracing::debug!(user = %self.ctx.username, server = %self.ctx.server_uuid(), path, "sftp file created");
                     self.record("server:sftp.create", json!({ "files": [path] }));
                 }
-                Some(m) => {
-                    if truncate && m.len() > 0 {
-                        self.fs().add_usage(-to_i64(m.len()));
-                    }
+                Some(_) => {
+                    // A truncation already updated the cached disk usage in `Filesystem::open`.
                     self.record("server:sftp.write", json!({ "files": [path] }));
                 }
             }

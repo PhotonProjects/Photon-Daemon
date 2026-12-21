@@ -298,10 +298,14 @@ async fn run_connection(
                         force_close_at = Some(request_disconnect(&handle, "session revoked"));
                     }
                 }
-                // Skipped events are not replayed: if one of them targeted this
-                // session, the session stays open.
+                // Skipped events are not replayed and one of them may have targeted this
+                // session: end it. The client reconnects and its credentials go through the
+                // Panel again.
                 Err(broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!(%ip, skipped = n, "sftp session missed revocation events");
+                    tracing::warn!(%ip, skipped = n, "sftp session missed revocation events, closing it");
+                    if force_close_at.is_none() {
+                        force_close_at = Some(request_disconnect(&handle, "session revoked"));
+                    }
                 }
                 Err(broadcast::error::RecvError::Closed) => revocations = None,
             },
