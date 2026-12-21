@@ -368,13 +368,11 @@ pub fn ensure_directories(cfg: &Config) -> Result<()> {
         }
     }
     std::fs::create_dir_all(cfg.install_log_directory()).context("unable to create the installation log directory")?;
-    // Server data must be reachable by the container user.
-    // This widens the 0o700 applied by the loop above for these two
-    // directories; each server root below `data` stays 0o700.
-    if rustix::process::geteuid().is_root() {
-        let _ = std::fs::set_permissions(&s.data, std::fs::Permissions::from_mode(0o755));
-        let _ = std::fs::set_permissions(&s.root_directory, std::fs::Permissions::from_mode(0o755));
-    }
+    // The root and data directories stay 0o700: containers reach their files
+    // through bind mounts set up by dockerd (root), so the host directories
+    // above a server root need no access for the container user, and other
+    // local users have no reason to list servers, `states.json` or
+    // `activity.jsonl`.
     Ok(())
 }
 
