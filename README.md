@@ -49,9 +49,21 @@ unchanged. The code is an original implementation that reuses no Wings code.
 
 - Linux x86_64 or aarch64, cgroups v2 recommended
 - Docker Engine 20.10 or newer
-- Rust 1.89 or newer to build
+- To build: Rust 1.89 or newer and a C toolchain (`gcc` or `clang`). A few
+  dependencies compile some C and assembly: ring (TLS) and the zstd decoder.
 
 ### Build
+
+On a fresh Debian or Ubuntu server, install the toolchain first
+(`dnf install gcc` on RHEL-like systems, `apk add build-base` on Alpine):
+
+```bash
+sudo apt install -y build-essential curl git
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+. "$HOME/.cargo/env"
+```
+
+Then, from the repository:
 
 ```bash
 cargo build --release
@@ -59,8 +71,8 @@ sudo install -m 0755 target/release/photon-daemon /usr/local/bin/photon-daemon
 ```
 
 The release profile enables fat LTO and `codegen-units = 1`, and strips
-symbols. The binary needs no system library: TLS (rustls + ring) and
-compression are pure Rust.
+symbols. The C toolchain is only needed to build: the binary needs no system
+library besides the C library, and there is no OpenSSL.
 
 ### Node configuration
 
