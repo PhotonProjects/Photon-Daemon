@@ -104,6 +104,27 @@ impl Drop for Slot {
     }
 }
 
+/// Logs a websocket refused because of its `Origin`. The browser only shows
+/// a generic connection error, so the reason is logged as a warning, with
+/// the origin the daemon expected. At most one warning a minute: anyone can
+/// trigger this.
+fn log_refused_origin(server: &str, origin: &str) {
+    static LAST_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST_WARNING.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        tracing::debug!(server, origin, "refusing websocket connection from unknown origin");
+        return;
+    }
+    *last = Some(Instant::now());
+    let panel = super::origin_of(&config::get().remote);
+    tracing::warn!(
+        server,
+        origin,
+        panel,
+        "refusing a websocket connection: its origin is neither the panel URL (`remote`) nor listed in `allowed_origins`"
+    );
+}
+
 /// Upgrade endpoint. It is not behind the node token: browsers connect
 /// directly and authenticate with their first `auth` message.
 pub async fn handler(
@@ -123,7 +144,7 @@ pub async fn handler(
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok())
         && !origin_allowed(origin)
     {
-        tracing::debug!(server = %uuid, origin, "refusing websocket connection from unknown origin");
+        log_refused_origin(&uuid, origin);
         return ApiError::forbidden("Origin not allowed.").into_response();
     }
     let ip = client_ip(&headers, Some(peer));
