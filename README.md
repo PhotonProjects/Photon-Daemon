@@ -1,7 +1,10 @@
 <br>
 <p align="center">
   <img src="https://cdn.photonpanel.dev/logos/daemon.png" alt="Photon Daemon logo" width="400">
-</p>photonpanel.dev>logos/dton Daemon is the node daemon of **Photon Panel**. It runs the Docker
+</p>
+<br>
+
+Photon Daemon is the node daemon of **Photon Panel**. It runs the Docker
 containers of game servers, serves the HTTP/WebSocket API used by the Panel,
 and includes an SFTP server.
 
