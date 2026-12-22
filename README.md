@@ -93,6 +93,27 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now photon-daemon
 ```
 
+### Firewall
+
+Browsers connect to the daemon directly for the console websocket, file
+uploads and downloads, and SFTP clients connect to it too. Open both ports to
+the Internet, not only to the Panel:
+
+```bash
+sudo ufw allow 8080/tcp   # API and websocket (api.port)
+sudo ufw allow 2022/tcp   # SFTP (system.sftp.bind_port)
+```
+
+Check the hosting provider's firewall as well. When the Panel runs on the same
+machine, it reaches the daemon locally, so adding the node and creating
+servers work while the console stays offline in the browser ("can't establish
+a connection to the server at ws://…").
+
+If the port is open and the console still does not connect, the daemon logs
+`refusing a websocket connection: its origin is neither the panel URL…`: the
+address in the browser must match `remote` (scheme, host and port), or be
+added to `allowed_origins`.
+
 ## Command line
 
 ```
