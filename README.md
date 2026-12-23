@@ -24,6 +24,7 @@ unchanged. The code is an original implementation that reuses no Wings code.
 - [Performance](#performance)
 - [Comparison with other daemons](#comparison-with-other-daemons)
 - [Development and tests](#development-and-tests)
+- [Releases](#releases)
 
 ## Features
 
@@ -47,15 +48,46 @@ unchanged. The code is an original implementation that reuses no Wings code.
 
 ### Requirements
 
-- Linux x86_64 or aarch64, cgroups v2 recommended
-- Docker Engine 20.10 or newer
-- To build: Rust 1.89 or newer and a C toolchain (`gcc` or `clang`). A few
-  dependencies compile some C and assembly: ring (TLS) and the zstd decoder.
+- Linux x86_64 or aarch64 with glibc 2.28 or newer: Debian 10+, Ubuntu
+  20.04+, RHEL, AlmaLinux or Rocky Linux 8+. Alpine (musl) is not supported
+  by the release binaries.
+- Docker Engine 20.10 or newer.
+- Root, unless rootless mode is configured. cgroups v2 recommended.
+- `ca-certificates` (HTTPS to the Panel, Let's Encrypt, S3) and `useradd`,
+  both present on standard server installs.
+- Ports 8080/tcp and 2022/tcp open (see [Firewall](#firewall)).
 
-### Build
+### Install a release
 
-On a fresh Debian or Ubuntu server, install the toolchain first
-(`dnf install gcc` on RHEL-like systems, `apk add build-base` on Alpine):
+Each [release](https://github.com/PhotonProjects/Photon-Daemon/releases)
+provides a single binary per architecture:
+
+```bash
+ARCH=$([ "$(uname -m)" = "x86_64" ] && echo amd64 || echo arm64)
+sudo curl -fL -o /usr/local/bin/photon-daemon \
+  "https://github.com/PhotonProjects/Photon-Daemon/releases/latest/download/photon-daemon_linux_${ARCH}"
+sudo chmod 0755 /usr/local/bin/photon-daemon
+photon-daemon version
+```
+
+To verify the download, compare it with the release's `SHA256SUMS`:
+
+```bash
+cd /usr/local/bin
+curl -fsSL https://github.com/PhotonProjects/Photon-Daemon/releases/latest/download/SHA256SUMS \
+  | grep "photon-daemon_linux_${ARCH}$" | sed "s/photon-daemon_linux_${ARCH}/photon-daemon/" | sha256sum --check
+```
+
+Releases also contain `photon-daemon_<version>_linux_<arch>.tar.gz`
+archives with the binary, the license, this README and the systemd unit. To
+update, download the new binary the same way and restart the service.
+
+### Build from source
+
+Building needs Rust 1.89 or newer and a C toolchain (`gcc` or `clang`): a
+few dependencies compile some C and assembly, ring (TLS) and the zstd
+decoder. On a fresh Debian or Ubuntu server (`dnf install gcc` on RHEL-like
+systems, `apk add build-base` on Alpine):
 
 ```bash
 sudo apt install -y build-essential curl git
@@ -72,7 +104,9 @@ sudo install -m 0755 target/release/photon-daemon /usr/local/bin/photon-daemon
 
 The release profile enables fat LTO and `codegen-units = 1`, and strips
 symbols. The C toolchain is only needed to build: the binary needs no system
-library besides the C library, and there is no OpenSSL.
+library besides the C library, and there is no OpenSSL. A binary built this
+way requires the glibc of the machine that built it, or newer; release
+binaries are linked against glibc 2.28 instead (see [Releases](#releases)).
 
 ### Node configuration
 
@@ -356,6 +390,29 @@ It requires root, Docker, `python3-requests`, `openssh-client` and `openssl`;
 the rest comes from the Python standard library. Missing requirements are
 reported before anything starts, and the default ports (8080, 8081, 8090,
 2022, 2023) are replaced by free ones when another program uses them.
+
+## Releases
+
+Pushing a version tag publishes a release: the
+[Release workflow](.github/workflows/release.yml) runs the tests, builds the
+amd64 and arm64 binaries against glibc 2.28 with
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), and attaches
+them to a GitHub release with their checksums.
+
+```bash
+# after setting the new version in Cargo.toml
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The tag must match the version in `Cargo.toml`. To build the same files
+locally (zig and cargo-zigbuild installed):
+
+```bash
+cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28
+cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.28
+contrib/package-release.sh v0.2.0 dist
+```
 
 ## License
 
