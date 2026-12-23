@@ -874,19 +874,22 @@ def sftp(node, user, password, batch, port=None):
     bf = os.path.join(WORK, "sftp-batch")
     with open(bf, "w") as f:
         f.write(batch)
-    # OpenSSH (8.4 and later) takes the password from the SSH_ASKPASS program
-    # when SSH_ASKPASS_REQUIRE=force, so no sshpass is needed. The script reads
-    # it from the environment to keep it out of the process list.
+    # OpenSSH takes the password from the SSH_ASKPASS program, so no sshpass
+    # is needed: forced by SSH_ASKPASS_REQUIRE since OpenSSH 8.4, and before
+    # that (RHEL 8 ships 8.0) whenever DISPLAY is set and there is no
+    # controlling terminal, hence the new session. The script reads the
+    # password from the environment to keep it out of the process list.
     askpass = os.path.join(WORK, "askpass.sh")
     if not os.path.exists(askpass):
         with open(askpass, "w") as f:
             f.write('#!/bin/sh\nprintf "%s\\n" "$E2E_SFTP_PASSWORD"\n')
         os.chmod(askpass, 0o700)
     env = dict(os.environ, SSH_ASKPASS=askpass, SSH_ASKPASS_REQUIRE="force", E2E_SFTP_PASSWORD=password)
+    env.setdefault("DISPLAY", ":0")
     return subprocess.run(
         ["sftp", "-P", str(port), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
          "-o", "PubkeyAuthentication=no", "-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1", "-b", bf, "{}@127.0.0.1".format(user)],
-        capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
     )
 
 
