@@ -1,0 +1,64 @@
+# Builds the release binaries and publishes them as a GitHub release when a
+# version tag (v0.1.0, v0.2.0...) is pushed. The tag must match the version
+# in Cargo.toml.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Binaries are linked against this glibc version (with zig as the linker),
+  # so one build runs on Debian 10+, Ubuntu 20.04+ and RHEL 8+ alike.
+  GLIBC: "2.28"
+  ZIG_VERSION: "0.17.1"
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the crate version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: |
+          cargo zigbuild --release --locked --target "x86_64-unknown-linux-gnu.$GLIBC"
+          cargo zigbuild --release --locked --target "aarch64-unknown-linux-gnu.$GLIBC"
+
+      - name: Package
+        run: contrib/package-release.sh "$GITHUB_REF_NAME" dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --verify-tag \
+            --title "Photon Daemon $GITHUB_REF_NAME" \
+            --generate-notes
